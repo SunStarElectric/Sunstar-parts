@@ -34,6 +34,15 @@
     return el;
   }
   const $ = (sel, root) => (root || document).querySelector(sel);
+  // Forms are plain divs: some preview windows block real form submission.
+  function formBox(attrs, ...kids) {
+    const handler = attrs.onsubmit; delete attrs.onsubmit;
+    const box = h('div', attrs, ...kids);
+    const fire = (e) => { e.preventDefault(); handler({ preventDefault() {} }); };
+    box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.tagName === 'INPUT') fire(e); });
+    box.querySelectorAll('button:not([type=button])').forEach((b) => { b.type = 'button'; b.addEventListener('click', fire); });
+    return box;
+  }
   const ap = (el, ...kids) => el.append(...kids.flat(Infinity).filter((k) => k != null && k !== false));
   function toast(msg, isErr) {
     const t = h('div', { class: 'toast' + (isErr ? ' err' : '') }, msg);
@@ -117,7 +126,11 @@
     st.loaded = true;
   }
   async function refreshReqCount() {
-    try { st.openReq = (await api.requests('submitted')).length; } catch (e) { st.openReq = 0; }
+    try {
+      const open = atLeast('approver') ? (await api.requests('submitted')).length : 0;
+      st.myReturned = (await api.requests('changes_requested')).filter((r) => r.submitted_by === st.me.id).length;
+      st.openReq = open + st.myReturned;
+    } catch (e) { st.openReq = 0; st.myReturned = 0; }
     const b = $('#reqbadge'); if (b) { b.textContent = st.openReq; b.style.display = st.openReq ? '' : 'none'; }
   }
   async function reloadParts() { indexParts(await api.loadParts()); }
@@ -135,7 +148,7 @@
   // ---------------------------------------------------------------- layout
   const NAV = [
     ['search', 'Search', 'viewer'], ['builder', 'Number Builder', 'viewer'], ['validate', 'Validator', 'viewer'],
-    ['bulk', 'Bulk Lookup', 'viewer'], ['requests', 'Requests', 'contributor'], ['worklist', 'Worklist', 'viewer'],
+    ['bulk', 'Bulk Lookup', 'viewer'], ['bulkadd', 'Bulk Add', 'contributor'], ['requests', 'Requests', 'contributor'], ['worklist', 'Worklist', 'viewer'],
     ['codes', 'Code Reference', 'viewer'], ['exports', 'Exports', 'viewer'], ['admin', 'Admin', 'admin'],
   ];
   function shell(route) {
@@ -144,7 +157,7 @@
       h('div', { class: 'brand' }, 'SUN-STAR ELECTRIC', h('small', null, 'Part Number Portal · ENG-PRT-001')),
       st.me && h('div', { class: 'userbox' },
         h('span', null, st.me.full_name || st.me.email), h('span', { class: 'role' }, st.me.role),
-        h('button', { onclick: () => (location.hash = '#/account') }, 'Account'),
+        h('button', { onclick: () => (go('#/account')) }, 'Account'),
         h('button', { onclick: () => api.signOut() }, 'Sign out')))));
     if (api.mode === 'demo') app.appendChild(h('div', { class: 'demo-banner' }, 'Demo mode — data is stored in this browser only. Add your Supabase details to js/config.js to go live.'));
     if (st.me && atLeast('viewer')) {
@@ -158,8 +171,22 @@
   }
 
   // ---------------------------------------------------------------- routing
+  // In-app navigation that still works where the address bar can't change (preview windows)
+  let curHash = location.hash;
+  function go(hash) {
+    curHash = hash;
+    try { if (location.hash !== hash) history.pushState(null, '', hash); } catch (e) { /* sandboxed: keep in memory */ }
+    render();
+  }
+  function setHashQuietly(hash) { curHash = hash; try { history.replaceState(null, '', hash); } catch (e) { /* ignore */ } }
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest && e.target.closest('a[href^="#/"]');
+    if (!a || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+    e.preventDefault(); go(a.getAttribute('href'));
+  });
+  window.addEventListener('popstate', () => { curHash = location.hash; render(); });
   function parseHash() {
-    const raw = location.hash.replace(/^#\/?/, '');
+    const raw = (curHash || '').replace(/^#\/?/, '');
     const [path, qs] = raw.split('?');
     const parts = path.split('/');
     return { route: parts[0] || 'search', arg: parts[1], params: new URLSearchParams(qs || '') };
@@ -182,19 +209,19 @@
       if (atLeast('admin') && route !== 'admin') main.appendChild(h('div', { class: 'card', style: 'border-color:var(--warn)' }, h('b', null, 'Setup not finished. '), 'Import the standard code tables and the parts list on ', h('a', { href: '#/admin' }, 'Admin → Import'), '.'));
       else if (!atLeast('admin')) { main.appendChild(h('div', { class: 'card' }, h('h1', null, 'The portal is not set up yet'), h('p', null, 'An admin needs to import the standard code tables. Check back soon.'))); return; }
     }
-    const views = { search: viewSearch, part: viewPart, builder: viewBuilder, validate: viewValidate, bulk: viewBulk, requests: viewRequests, worklist: viewWorklist, codes: viewCodes, exports: viewExports, admin: viewAdmin };
+    const views = { search: viewSearch, part: viewPart, builder: viewBuilder, validate: viewValidate, bulk: viewBulk, bulkadd: viewBulkAdd, requests: viewRequests, worklist: viewWorklist, codes: viewCodes, exports: viewExports, admin: viewAdmin };
     const fn = views[route] || viewSearch;
     const navItem = NAV.find((n) => n[0] === route);
     if (navItem && !atLeast(navItem[2])) { main.appendChild(h('div', { class: 'card' }, 'Your role does not include this page.')); return; }
     if (!st.codes && ['builder', 'validate', 'codes'].includes(route)) { main.appendChild(h('div', { class: 'card' }, 'Import the standard code tables first (Admin → Import).')); return; }
     fn(main, arg, params);
   }
-  window.addEventListener('hashchange', render);
+  window.addEventListener('hashchange', () => { if (location.hash !== curHash) { curHash = location.hash; render(); } });
   api.onAuth((event, session) => {
-    if (event === 'PASSWORD_RECOVERY') { location.hash = '#/set-password'; return; }
+    if (event === 'PASSWORD_RECOVERY') { go('#/set-password'); return; }
     // supabase-js also fires SIGNED_IN when the tab regains focus; only reload for a different user
     if (event === 'SIGNED_IN' && st.me && session && session.user && session.user.id === st.me.id) return;
-    if (event === 'SIGNED_IN' || event === 'SIGNED_OUT') { st.me = null; st.loaded = false; if (event === 'SIGNED_OUT') location.hash = '#/search'; render(); }
+    if (event === 'SIGNED_IN' || event === 'SIGNED_OUT') { st.me = null; st.loaded = false; st.reqTab = 'submitted'; st.reqTabChosen = false; st.reqBatch = ''; if (event === 'SIGNED_OUT') go('#/search'); else render(); }
   });
 
   // ---------------------------------------------------------------- auth views
@@ -212,7 +239,7 @@
       btn.textContent = mode === 'login' ? 'Sign in' : 'Email me a reset link';
       toggle.textContent = mode === 'login' ? 'Forgot password?' : 'Back to sign in';
     } }, 'Forgot password?');
-    const form = h('form', { class: 'stack', onsubmit: async (e) => {
+    const form = formBox({ class: 'stack', onsubmit: async (e) => {
       e.preventDefault(); btn.disabled = true; msg.textContent = '';
       try {
         if (mode === 'login') await api.signIn(email.value.trim(), pw.value);
@@ -221,7 +248,11 @@
       btn.disabled = false;
     } }, h('label', { class: 'f' }, 'Email', email), pwRow, btn, toggle, msg);
     app.appendChild(h('div', { class: 'topbar' }, h('div', { class: 'inner' }, h('div', { class: 'brand' }, 'SUN-STAR ELECTRIC', h('small', null, 'Part Number Portal')))));
-    if (api.mode === 'demo') app.appendChild(h('div', { class: 'demo-banner' }, 'Demo mode — sign in as admin@demo, approver@demo, contributor@demo or viewer@demo (any password).'));
+    if (api.mode === 'demo') {
+      app.appendChild(h('div', { class: 'demo-banner' }, 'Demo mode — pick a role below, or sign in as admin@demo, approver@demo, contributor@demo or viewer@demo (any password).'));
+      form.appendChild(h('div', { style: 'border-top:1px solid var(--line);padding-top:12px' }, h('div', { class: 'small muted', style: 'margin-bottom:6px' }, 'Demo — sign in as:'),
+        h('div', { class: 'row' }, ['admin', 'approver', 'contributor', 'viewer'].map((r) => h('button', { type: 'button', class: 'btn small', onclick: () => api.signIn(r + '@demo', 'x').catch((e) => (msg.textContent = e.message)) }, r[0].toUpperCase() + r.slice(1))))));
+    }
     app.appendChild(h('div', { class: 'login' }, h('div', { class: 'card' }, h('h1', null, 'Sign in'), h('p', { class: 'sub' }, 'Internal use only. Accounts are issued by Engineering.'), form)));
     email.focus();
   }
@@ -231,11 +262,11 @@
     const msg = h('p', { class: 'small' });
     app.appendChild(h('div', { class: 'topbar' }, h('div', { class: 'inner' }, h('div', { class: 'brand' }, 'SUN-STAR ELECTRIC', h('small', null, 'Part Number Portal')))));
     app.appendChild(h('div', { class: 'login' }, h('div', { class: 'card' }, h('h1', null, 'Set your password'),
-      h('form', { class: 'stack', onsubmit: async (e) => {
+      formBox({ class: 'stack', onsubmit: async (e) => {
         e.preventDefault();
         if (p1.value.length < 10) { msg.textContent = 'Use at least 10 characters.'; return; }
         if (p1.value !== p2.value) { msg.textContent = 'The two passwords do not match.'; return; }
-        try { await api.updatePassword(p1.value); location.hash = '#/search'; toast('Password saved'); } catch (err) { msg.textContent = err.message; }
+        try { await api.updatePassword(p1.value); go('#/search'); toast('Password saved'); } catch (err) { msg.textContent = err.message; }
       } }, h('label', { class: 'f' }, 'New password', p1), h('label', { class: 'f' }, 'Repeat password', p2), h('button', { class: 'btn primary' }, 'Save password'), msg))));
   }
   function viewPendingAccess() {
@@ -250,7 +281,7 @@
     main.appendChild(h('h1', null, 'Account'));
     main.appendChild(h('div', { class: 'card' }, h('dl', { class: 'kv' }, h('dt', null, 'Email'), h('dd', null, st.me.email), h('dt', null, 'Role'), h('dd', null, st.me.role), h('dt', null, 'What you can do'), h('dd', null, roleBlurb(st.me.role)))));
     main.appendChild(h('div', { class: 'card', style: 'max-width:420px' }, h('h2', { style: 'margin-top:0' }, 'Change password'),
-      h('form', { class: 'stack', onsubmit: async (e) => {
+      formBox({ class: 'stack', onsubmit: async (e) => {
         e.preventDefault();
         if (p1.value.length < 10) return toast('Use at least 10 characters', true);
         if (p1.value !== p2.value) return toast('The passwords do not match', true);
@@ -305,7 +336,7 @@
       if (list.length > s.shown) results.appendChild(h('p', null, h('button', { class: 'btn', onclick: () => { s.shown += 200; draw(); } }, 'Show more')));
     };
     let timer;
-    input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { s.q = input.value; s.shown = 100; history.replaceState(null, '', '#/search' + (s.q ? '?q=' + encodeURIComponent(s.q) : '')); draw(); }, 150); });
+    input.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { s.q = input.value; s.shown = 100; setHashQuietly('#/search' + (s.q ? '?q=' + encodeURIComponent(s.q) : '')); draw(); }, 150); });
     convSel.addEventListener('change', () => { s.conv = convSel.value; draw(); });
     main.appendChild(h('div', { class: 'card' }, input, h('div', { class: 'row', style: 'margin-top:10px;justify-content:space-between' }, chips, convSel)));
     main.appendChild(results);
@@ -326,7 +357,7 @@
     terms = terms || [];
     return h('div', { class: 'tablewrap' }, h('table', { class: 't' },
       h('thead', null, h('tr', null, h('th', null, 'Old Part Number'), h('th', null, 'New Part Number'), h('th', null, 'Description'), compact ? null : h('th', null, 'Status'), extra ? h('th', null, extra.label) : null)),
-      h('tbody', null, list.map((p) => h('tr', { class: 'click', onclick: () => (location.hash = '#/part/' + p.id) },
+      h('tbody', null, list.map((p) => h('tr', { class: 'click', onclick: () => (go('#/part/' + p.id)) },
         h('td', { class: 'pn' }, highlight(p.old_pn || '—', terms)),
         h('td', { class: 'pn new' }, highlight(p.new_pn || (p.status === 'Excluded' ? '—' : ''), terms)),
         h('td', null, highlight(p.description, terms), st.noteCount.get(p.id) ? h('span', { class: 'pill', title: 'Notes' }, ' ✎ ' + st.noteCount.get(p.id)) : null),
@@ -428,7 +459,7 @@
           if (req.new_pn == null && req.description == null && req.status_value == null) return toast('Nothing changed', true);
           if (req.new_pn && !R.validate(req.new_pn).ok) return toast('Fix the part number problems first', true);
           if (!req.justification) return toast('Give a reason for the change', true);
-          await guard(() => api.submitRequest(req), 'Change request submitted for approval'); await refreshReqCount(); location.hash = '#/requests';
+          await guard(() => api.submitRequest(req), 'Change request submitted for approval'); await refreshReqCount(); go('#/requests');
         } }, 'Submit change for approval')));
   }
   function adminEditForm(p) {
@@ -443,7 +474,7 @@
           } }, 'Save'),
           h('button', { class: 'btn danger', onclick: async () => {
             if (!confirm('Delete ' + (p.old_pn || p.new_pn) + ' from the catalogue? This is logged but cannot be undone here.')) return;
-            await guard(() => api.deletePart(p.id), 'Deleted'); await reloadParts(); location.hash = '#/search';
+            await guard(() => api.deletePart(p.id), 'Deleted'); await reloadParts(); go('#/search');
           } }, 'Delete part'))));
   }
 
@@ -674,9 +705,11 @@
       });
       const found = rows.filter((r) => r.p).length;
       out.appendChild(h('p', null, h('b', null, found + ' of ' + rows.length + ' found. '), rows.length - found ? (rows.length - found) + ' not in the catalogue.' : ''));
+      const missing = rows.filter((r) => !r.p).map((r) => r.q);
+      if (missing.length && atLeast('contributor')) out.appendChild(h('button', { class: 'btn small primary', style: 'margin:0 8px 8px 0', onclick: () => { st.bulkAddPrefill = missing; go('#/bulkadd'); } }, 'Add the ' + missing.length + ' not found → Bulk Add'));
       out.appendChild(h('button', { class: 'btn small', style: 'margin-bottom:8px', onclick: () => download('bulk_lookup_' + today() + '.csv', toCSV(rows, [{ label: 'Input', get: (r) => r.q }, { label: 'Old Part Number', get: (r) => (r.p ? r.p.old_pn : '') }, { label: 'New Part Number', get: (r) => (r.p ? r.p.new_pn : '') }, { label: 'Description', get: (r) => (r.p ? r.p.description : '') }, { label: 'Status', get: (r) => (r.p ? r.p.status : '') }, { label: 'Match', get: (r) => r.how }])) }, 'Download results'));
       out.appendChild(h('div', { class: 'tablewrap' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['Input', 'New Part Number', 'Description', 'Status', 'Match'].map((x) => h('th', null, x)))),
-        h('tbody', null, rows.map((r) => h('tr', { class: r.p ? 'click' : '', onclick: r.p ? () => (location.hash = '#/part/' + r.p.id) : null },
+        h('tbody', null, rows.map((r) => h('tr', { class: r.p ? 'click' : '', onclick: r.p ? () => (go('#/part/' + r.p.id)) : null },
           h('td', { class: 'pn' }, r.q), h('td', { class: 'pn new' }, r.p ? r.p.new_pn || '—' : ''), h('td', null, r.p ? r.p.description : h('a', { href: '#/search?q=' + encodeURIComponent(r.q), onclick: (e) => e.stopPropagation() }, 'Search')),
           h('td', null, r.p ? status(r.p.status) : ''), h('td', { class: 'small', style: r.p ? '' : 'color:var(--bad)' }, r.how)))))));
     };
@@ -685,32 +718,295 @@
     main.appendChild(out);
   }
 
+  // ---------------------------------------------------------------- bulk add
+  const normPN = (v) => (v || '').trim().toUpperCase().replace(/([0-9A-Z])X(?=\d|M\d)/g, '$1x');
+  function parseGrid(text) {
+    text = (text || '').replace(/^\ufeff/, '');
+    if (!text.trim()) return [];
+    if (!text.includes('\t') && text.includes('|')) return text.split(/\r?\n/).map((l) => l.split('|').map((c) => c.trim())).filter((r) => r.some(Boolean));
+    if (text.includes('\t')) return text.split(/\r?\n/).map((l) => l.split('\t').map((c) => c.trim().replace(/^"(.*)"$/, '$1'))).filter((r) => r.some(Boolean));
+    return parseCSV(text).map((r) => r.map((c) => c.trim()));
+  }
+  function gridToRows(grid) {
+    if (!grid.length) return [];
+    const head = grid[0].map((x) => x.toLowerCase());
+    const isHeader = head.some((x) => /old|legacy|new|proposed|desc|reason|part ?num/.test(x)) && !grid[0].some((x) => R.validate(x).ok);
+    let map;
+    if (isHeader) {
+      const find = (re) => head.findIndex((x) => re.test(x));
+      map = { old: find(/old|legacy/), neu: find(/new|proposed/), desc: find(/desc/), why: find(/reason|note|why|ref|justif/) };
+      if (map.neu < 0 && map.old < 0) map.neu = 0;
+      grid = grid.slice(1);
+    } else {
+      const w = Math.max(...grid.map((r) => r.length));
+      const col2IsNumber = w === 2 && grid.filter((r) => r[1] && R.classify(r[1].toUpperCase())).length > grid.length / 2;
+      map = w === 1 ? { old: -1, neu: 0, desc: -1, why: -1 }
+        : w === 2 ? (col2IsNumber ? { old: 0, neu: 1, desc: -1, why: -1 } : { old: -1, neu: 0, desc: 1, why: -1 })
+          : { old: 0, neu: 1, desc: 2, why: 3 };
+    }
+    const g = (r, i) => (i >= 0 ? (r[i] || '').trim() : '');
+    return grid.map((r) => ({ old: g(r, map.old), neu: normPN(g(r, map.neu)), desc: g(r, map.desc), why: g(r, map.why), include: true }))
+      .filter((r) => r.old || r.neu);
+  }
+  function checkBulkRows(rows, openReqs) {
+    const cntNew = new Map(), cntOld = new Map();
+    const isSkip = (r) => { const ex = r.old ? st.byOld.get(r.old.toUpperCase()) : null; return ex && (!r.neu || r.neu.toUpperCase() === (ex.new_pn || '').toUpperCase()) && (!r.desc || r.desc === (ex.description || '')); };
+    rows.forEach((r) => {
+      if (!r.include || isSkip(r)) return;
+      if (r.neu) cntNew.set(r.neu.toUpperCase(), (cntNew.get(r.neu.toUpperCase()) || 0) + 1);
+      if (r.old) cntOld.set(r.old.toUpperCase(), (cntOld.get(r.old.toUpperCase()) || 0) + 1);
+    });
+    const openNew = new Map(), openOld = new Map();
+    openReqs.forEach((q) => { if (q.new_pn) openNew.set(q.new_pn.toUpperCase(), q.id); if (q.old_pn) openOld.set(q.old_pn.toUpperCase(), q.id); });
+    rows.forEach((r) => {
+      const E = [], W = [];
+      const OLD = r.old.toUpperCase(), NEW = r.neu.toUpperCase();
+      const existing = r.old ? st.byOld.get(OLD) : null;
+      r.part = existing || null;
+      r.action = existing ? 'change' : 'new';
+      r.changes = {};
+      if (existing) {
+        if (r.neu && NEW !== (existing.new_pn || '').toUpperCase()) r.changes.new_pn = r.neu;
+        if (r.desc && r.desc !== (existing.description || '')) r.changes.description = r.desc;
+        if (r.changes.new_pn && ['Excluded', 'Unchanged'].includes(existing.status)) r.changes.status_value = 'Converted';
+        if (!Object.keys(r.changes).length) { r.action = 'skip'; W.push('Already matches the catalogue — nothing to change'); }
+        else if (existing.new_pn && r.changes.new_pn) W.push('Replaces existing number ' + existing.new_pn);
+      } else {
+        if (!r.neu) E.push(r.old ? 'Old number is not in the catalogue and no new number was given' : 'No new number');
+        if (!r.desc) E.push('Description is required for a new part');
+      }
+      if (r.neu) {
+        const v = R.validate(r.neu);
+        v.issues.forEach((i) => (i.level === 'error' ? E : W).push(i.msg));
+        const used = (st.byNew.get(NEW) || []).filter((p) => !existing || p.id !== existing.id);
+        if (used.length && r.action !== 'skip') W.push('Number already used by ' + used.map((p) => p.old_pn || p.new_pn).join(', ') + ' — approver must confirm it is the same part');
+        if (r.include && r.action !== 'skip' && cntNew.get(NEW) > 1) E.push('Same new number appears more than once in this list');
+      }
+      if (r.include && r.action !== 'skip' && r.old && cntOld.get(OLD) > 1) E.push('Same old number appears more than once in this list');
+      if (r.action !== 'skip') {
+        if (r.neu && openNew.has(NEW)) E.push('Already in open request #' + openNew.get(NEW));
+        else if (r.old && openOld.has(OLD)) E.push('Already in open request #' + openOld.get(OLD));
+      }
+      r.errors = E; r.warnings = W;
+      r.state = !r.include ? 'off' : r.action === 'skip' ? 'skip' : E.length ? 'error' : W.length ? 'warn' : 'ok';
+    });
+  }
+  async function viewBulkAdd(main) {
+    main.appendChild(h('h1', null, 'Bulk Add'));
+    main.appendChild(h('p', { class: 'sub' }, 'Type parts one line at a time, paste rows from Excel, or upload a CSV. Every line is checked like the Number Builder. Lines whose old number is already in the catalogue become change requests — that is how you fill in Pending parts. Everything goes to the approval queue as one batch, and each line is approved or sent back on its own.'));
+    let rows = [], openReqs = [];
+    try { openReqs = await api.requests('submitted'); } catch (e) { openReqs = []; }
+    const LABEL = { ok: ['Ready', 'Converted'], warn: ['Check', 'Pending'], error: ['Fix', 'rejected'], skip: ['No change', 'Unchanged'], off: ['Left out', 'Excluded'] };
+
+    // ---- quick entry line
+    const qOld = h('input', { class: 'mono', placeholder: 'optional' });
+    const qNew = h('input', { class: 'mono', placeholder: 'e.g. HW-MCS-02000-TC' });
+    const qDesc = h('input', { placeholder: 'type, or leave blank to use the suggestion' });
+    const qWhy = h('input', { placeholder: 'optional' });
+    const qPreview = h('div', { class: 'small', style: 'min-height:20px' });
+    const qInputs = [qOld, qNew, qDesc, qWhy];
+    function quickRow() {
+      const r = { old: qOld.value.trim(), neu: normPN(qNew.value), desc: qDesc.value.trim(), why: qWhy.value.trim(), include: true };
+      const ex = r.old ? st.byOld.get(r.old.toUpperCase()) : null;
+      const sugg = ex ? '' : r.neu && R.validate(r.neu).ok ? R.suggestDescription(r.neu) : '';
+      qDesc.placeholder = ex ? 'blank keeps: ' + (ex.description || '—') : sugg || 'type, or leave blank to use the suggestion';
+      if (!r.desc && sugg) { r.desc = sugg; r.autoDesc = true; }
+      return r;
+    }
+    function quickPreview() {
+      qPreview.innerHTML = '';
+      const r = quickRow();
+      if (!r.old && !r.neu) return;
+      checkBulkRows(rows.concat([r]), openReqs);
+      const ex = r.part;
+      ap(qPreview, h('span', { class: 'st ' + LABEL[r.state][1] }, LABEL[r.state][0]), ' ',
+        r.action === 'change' ? h('span', null, 'Changes ', h('b', { class: 'mono' }, ex.old_pn), ' (now ', ex.new_pn || 'no number', ', ' + ex.status + ') ') : r.action === 'new' ? 'New part ' : '',
+        r.errors.map((m) => h('span', { style: 'color:var(--bad);margin-left:8px' }, m)), r.warnings.map((m) => h('span', { style: 'color:var(--warn);margin-left:8px' }, m)));
+      checkBulkRows(rows, openReqs);
+    }
+    function quickAdd() {
+      const r = quickRow();
+      if (!r.old && !r.neu) { qNew.focus(); return; }
+      rows.push(r); qInputs.forEach((i) => (i.value = '')); qPreview.innerHTML = ''; qDesc.placeholder = 'type, or leave blank to use the suggestion';
+      renderTable(); (qOld.value === '' ? qOld : qNew).focus();
+    }
+    qInputs.forEach((i) => {
+      i.addEventListener('input', () => { if (i === qNew) { const v = normPN(qNew.value); if (v !== qNew.value) { const pos = qNew.selectionStart; qNew.value = v; qNew.setSelectionRange(pos, pos); } } quickPreview(); });
+      i.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); quickAdd(); } });
+    });
+
+    // ---- paste / upload
+    const ta = h('textarea', { rows: 4, class: 'mono', placeholder: 'Paste rows from Excel here (Old, New, Description, Reason). They are added to the list below automatically.\nTyping several lines yourself? Separate the columns with |  e.g.  694-833-200-CATC | HW-MCS-02000-TC | 2.000" Shaft Seal | per drawing' });
+    const file = h('input', { type: 'file', accept: '.csv,.txt,text/csv' });
+    const addPasted = () => { const add = gridToRows(parseGrid(ta.value)); if (!add.length) return toast('Nothing to add — check the columns', true); rows.push(...add); ta.value = ''; renderTable(); toast(add.length + ' line' + (add.length > 1 ? 's' : '') + ' added'); };
+    ta.addEventListener('paste', () => setTimeout(() => { if (ta.value.includes('\t')) addPasted(); }, 30));
+    file.addEventListener('change', async () => { const f = file.files[0]; if (f) { ta.value = await f.text(); file.value = ''; addPasted(); } });
+    if (st.bulkAddPrefill) { rows.push(...st.bulkAddPrefill.map((o) => ({ old: o, neu: '', desc: '', why: '', include: true }))); st.bulkAddPrefill = null; }
+
+    const batchName = h('input', { value: 'Bulk add ' + today() + ' — ' + (st.me.full_name || st.me.email) });
+    const batchWhy = h('input', { placeholder: 'Reason for the whole batch (used where a line has none)' });
+    const autoDesc = h('input', { type: 'checkbox' });
+    const summary = h('div'); const tableBox = h('div'); const actions = h('div', { class: 'row', style: 'margin-top:12px' }); const result = h('div');
+
+    function refresh() {
+      if (autoDesc.checked) rows.forEach((r) => { if (r.autoDesc || !r.desc) { const s2 = r.neu && R.validate(r.neu).ok && !(r.old && st.byOld.get(r.old.toUpperCase())) ? R.suggestDescription(r.neu) : ''; if (s2 && r.desc !== s2) { r.desc = s2; r.autoDesc = true; if (r.descInput) r.descInput.value = s2; } } });
+      checkBulkRows(rows, openReqs);
+      const c = { ok: 0, warn: 0, error: 0, skip: 0, off: 0 };
+      rows.forEach((r) => {
+        c[r.state]++;
+        if (!r.tr) return;
+        r.stCell.innerHTML = ''; ap(r.stCell, h('span', { class: 'st ' + LABEL[r.state][1] }, LABEL[r.state][0]));
+        r.actCell.textContent = r.action === 'new' ? 'New part' : r.action === 'change' ? 'Change ' + r.part.old_pn + (r.part.status === 'Pending' ? ' (Pending)' : '') : '—';
+        r.chkCell.innerHTML = '';
+        if (r.include) ap(r.chkCell, r.errors.map((m) => h('div', { style: 'color:var(--bad)' }, m)), r.warnings.map((m) => h('div', { style: 'color:var(--warn)' }, m)));
+        r.tr.style.opacity = r.include ? '' : '.45';
+      });
+      const sendable = c.ok + c.warn;
+      summary.innerHTML = '';
+      if (rows.length) ap(summary, h('div', { class: 'row', style: 'margin:12px 0' },
+        [['ok', 'Ready'], ['warn', 'Ready, check notes'], ['error', 'Need fixing'], ['skip', 'No change'], ['off', 'Left out']].map(([k, l]) => h('div', { class: 'stat', style: 'cursor:default' }, h('b', null, c[k]), h('span', null, l)))));
+      actions.innerHTML = '';
+      if (!rows.length) return;
+      ap(actions,
+        h('button', { class: 'btn primary', disabled: !sendable, onclick: () => submit(false) }, 'Submit ' + sendable + ' for approval'),
+        atLeast('approver') ? h('button', { class: 'btn ok', disabled: !c.ok, title: 'Lines marked “Check” stay open for review', onclick: () => submit(true) }, 'Submit and approve ' + c.ok + ' now') : null,
+        h('button', { class: 'btn', onclick: () => download('bulk_add_check_' + today() + '.csv', toCSV(rows, [{ label: 'Old Part Number', get: (r) => r.old }, { label: 'New Part Number', get: (r) => r.neu }, { label: 'Description', get: (r) => r.desc }, { label: 'Reason', get: (r) => r.why }, { label: 'Result', get: (r) => LABEL[r.state][0] }, { label: 'Problems', get: (r) => r.errors.concat(r.warnings).join(' | ') }])) }, 'Download check results'),
+        h('button', { class: 'btn danger', onclick: () => { if (confirm('Clear all ' + rows.length + ' lines?')) { rows = []; renderTable(); } } }, 'Clear list'),
+        c.error ? h('span', { class: 'small muted' }, 'Lines marked Fix are not sent. Edit them in the table, or remove them.') : null);
+    }
+    function renderTable() {
+      tableBox.innerHTML = '';
+      if (!rows.length) { refresh(); return; }
+      const inp = (r, key, cls) => h('input', { value: r[key], class: cls || '', oninput: (e) => { r[key] = key === 'neu' ? normPN(e.target.value) : e.target.value; if (key === 'neu' && e.target.value !== r[key]) { const pos = e.target.selectionStart; e.target.value = r[key]; e.target.setSelectionRange(pos, pos); } if (key === 'desc') r.autoDesc = false; refresh(); } });
+      const body = h('tbody', null, rows.map((r, i) => {
+        r.stCell = h('td'); r.actCell = h('td', { class: 'small' }); r.chkCell = h('td', { class: 'small' });
+        r.descInput = inp(r, 'desc');
+        r.tr = h('tr', null,
+          h('td', null, h('input', { type: 'checkbox', title: 'Include this line', checked: r.include, onchange: (e) => { r.include = e.target.checked; refresh(); } })),
+          h('td', { class: 'small muted' }, i + 1), h('td', { class: 'pn' }, inp(r, 'old', 'mono')), h('td', { class: 'pn' }, inp(r, 'neu', 'mono')),
+          h('td', { style: 'min-width:240px' }, r.descInput), h('td', null, inp(r, 'why')), r.actCell, r.stCell, r.chkCell,
+          h('td', null, h('button', { class: 'btn small danger', title: 'Remove line', onclick: () => { rows.splice(i, 1); renderTable(); } }, '✕')));
+        return r.tr;
+      }));
+      ap(tableBox, h('div', { class: 'tablewrap' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['', '#', 'Old Part Number', 'New Part Number', 'Description', 'Reason', 'Action', 'Result', 'Problems / notes', ''].map((x) => h('th', null, x)))), body)));
+      refresh();
+    }
+    async function submit(approveNow) {
+      const send = rows.filter((r) => r.include && (r.state === 'ok' || r.state === 'warn'));
+      const batch = batchName.value.trim() || 'Bulk add ' + today();
+      const key = (q) => [q.kind, q.part_id || '', (q.new_pn || '').toUpperCase(), (q.old_pn || '').toUpperCase()].join('|');
+      const reqs = [], ready = new Set();
+      send.forEach((r) => {
+        const base = { batch, justification: r.why || batchWhy.value.trim() || null };
+        const q = r.action === 'change'
+          ? Object.assign(base, { kind: 'change', part_id: r.part.id, old_pn: r.part.old_pn }, r.changes)
+          : Object.assign(base, { kind: 'new', old_pn: r.old || null, new_pn: r.neu, description: r.desc.trim() });
+        reqs.push(q);
+        if (r.state === 'ok') ready.add(key(q));
+      });
+      if (!reqs.length) return;
+      if (!confirm('Send ' + reqs.length + ' line' + (reqs.length > 1 ? 's' : '') + ' as batch “' + batch + '”' + (approveNow ? ' and approve the ready ones now' : '') + '?')) return;
+      let created;
+      try { created = await api.submitRequest(reqs); } catch (e) { toast(e.message, true); return; }
+      let approved = 0; const failed = [];
+      if (approveNow) {
+        for (const q of created) {
+          if (!ready.has(key(q))) continue;
+          try { await api.approve(q.id, 'Bulk approved — ' + batch, false); approved++; } catch (e) { failed.push((q.new_pn || q.old_pn) + ': ' + e.message); }
+        }
+        await reloadParts();
+      }
+      await refreshReqCount();
+      openReqs = await api.requests('submitted').catch(() => []);
+      result.innerHTML = '';
+      ap(result, h('div', { class: 'card', style: 'border-left:4px solid var(--ok)' },
+        h('b', null, created.length + ' line' + (created.length > 1 ? 's' : '') + ' submitted as “' + batch + '”.'),
+        approveNow ? h('div', null, approved + ' approved and now in the catalogue; ' + (created.length - approved) + ' left open for review.') : h('div', null, 'Each line is waiting on the Requests page; an approver will approve it or send it back with a note.'),
+        failed.length ? h('div', { style: 'color:var(--bad)' }, 'Could not approve: ', failed.join('; ')) : null,
+        h('p', null, h('a', { href: '#/requests?batch=' + encodeURIComponent(batch) }, 'Open this batch on the Requests page'))));
+      rows = rows.filter((r) => !send.includes(r));
+      renderTable();
+      result.scrollIntoView({ behavior: 'smooth' });
+    }
+    autoDesc.addEventListener('change', () => { if (!autoDesc.checked) rows.forEach((r) => { if (r.autoDesc) { r.desc = ''; r.autoDesc = false; if (r.descInput) r.descInput.value = ''; } }); refresh(); });
+    const lbl = (t, el, grow) => h('label', { class: 'f' + (grow ? ' grow' : ''), style: grow ? '' : 'flex:0 1 200px' }, t, el);
+    ap(main,
+      h('div', { class: 'card stack' },
+        h('h2', { style: 'margin:0' }, 'Type a line'),
+        h('div', { class: 'row' }, lbl('Old part number', qOld), lbl('New part number', qNew, true), lbl('Description', qDesc, true), lbl('Reason', qWhy), h('button', { class: 'btn primary', onclick: quickAdd }, 'Add line ↵')),
+        qPreview,
+        h('p', { class: 'small muted', style: 'margin:0' }, 'Press Enter to add the line and start the next one. Leave Old blank for a brand-new part; enter only an Old number to see it checked and fill in the rest in the table.')),
+      h('details', { class: 'card' }, h('summary', { style: 'cursor:pointer;font-weight:700' }, 'Paste from Excel or upload a CSV'),
+        h('div', { class: 'stack', style: 'margin-top:10px' }, ta,
+          h('div', { class: 'row' }, h('button', { class: 'btn', onclick: addPasted }, 'Add these lines'), h('label', { class: 'f' }, 'Or upload a CSV', file),
+            h('button', { class: 'btn small', onclick: () => download('bulk_add_template.csv', toCSV([{ o: '694-833-200-CATC', n: 'HW-MCS-02000-TC', d: '2.000" - Shaft Seal - CBN - Rotary', w: 'Per drawing / PO reference' }], [{ label: 'Old Part Number', get: (r) => r.o }, { label: 'New Part Number', get: (r) => r.n }, { label: 'Description', get: (r) => r.d }, { label: 'Reason', get: (r) => r.w }])) }, 'Download template')))),
+      h('div', { class: 'card row' }, lbl('Batch name', batchName, true), lbl('Batch reason', batchWhy, true), h('label', { class: 'small' }, autoDesc, ' Fill blank descriptions from the number')),
+      summary, tableBox, actions, result);
+    renderTable();
+    qOld.focus();
+  }
+
   // ---------------------------------------------------------------- requests
-  async function viewRequests(main) {
+  async function viewRequests(main, arg, params) {
     main.appendChild(h('h1', null, 'Requests'));
     main.appendChild(h('p', { class: 'sub' }, atLeast('approver') ? 'New parts and changes waiting for approval. Each one is re-checked against the standard and the catalogue before you decide.' : 'Your submitted requests and their outcome.'));
-    const tabs = h('div', { class: 'subtabs' }); const list = h('div', null, h('div', { class: 'loading' }, 'Loading…'));
-    ap(main, tabs, list);
-    const T = [['submitted', 'Open'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['withdrawn', 'Withdrawn'], ['', 'All']];
+    if (params && params.has('batch')) { st.reqBatch = params.get('batch'); st.reqTab = 'submitted'; }
+    const tabs = h('div', { class: 'subtabs' }); const bar = h('div'); const list = h('div', null, h('div', { class: 'loading' }, 'Loading…'));
+    ap(main, tabs, bar, list);
+    const T = [['submitted', 'Open'], ['changes_requested', 'Sent back'], ['approved', 'Approved'], ['rejected', 'Rejected'], ['withdrawn', 'Withdrawn'], ['', 'All']];
+    if (!st.reqTabChosen && st.myReturned && !(params && params.has('batch'))) st.reqTab = 'changes_requested';
     const draw = async () => {
-      tabs.innerHTML = '';
-      T.forEach(([k, label]) => tabs.appendChild(h('button', { class: st.reqTab === k ? 'on' : '', onclick: () => { st.reqTab = k; draw(); } }, label)));
+      st.reqTabChosen = true;
+      tabs.innerHTML = ''; bar.innerHTML = '';
+      T.forEach(([k, label]) => tabs.appendChild(h('button', { class: st.reqTab === k ? 'on' : '', onclick: () => { st.reqTab = k; draw(); } }, label, k === 'changes_requested' && st.myReturned ? h('span', { class: 'badge' }, st.myReturned) : null)));
       let rows;
       try { rows = await api.requests(st.reqTab || null); } catch (e) { list.innerHTML = ''; list.appendChild(h('div', { class: 'card' }, e.message)); return; }
+      const batches = [...new Set(rows.map((r) => r.batch).filter(Boolean))];
+      if (st.reqBatch && !batches.includes(st.reqBatch)) st.reqBatch = '';
+      if (st.reqBatch) rows = rows.filter((r) => r.batch === st.reqBatch);
+      const selectable = st.reqTab === 'submitted' && atLeast('approver');
+      const picked = new Set();
+      const count = h('b', null, '0 selected');
+      const upd = () => { count.textContent = picked.size + ' selected'; };
+      const filter = batches.length ? h('label', { class: 'f' }, 'Batch', h('select', { style: 'width:auto', onchange: (e) => { st.reqBatch = e.target.value; draw(); } },
+        h('option', { value: '' }, 'All requests'), batches.map((b) => h('option', { value: b, selected: b === st.reqBatch }, b)))) : null;
+      if (selectable && rows.length) {
+        const note = h('input', { placeholder: 'Note (required to send back or reject)' });
+        const runAll = async (fn, verb) => {
+          if (!picked.size) return toast('Tick the requests first', true);
+          if (!confirm(verb + ' ' + picked.size + ' request(s)?')) return;
+          let ok = 0; const bad = [];
+          for (const id of picked) { try { await fn(id); ok++; } catch (e) { bad.push('#' + id + ': ' + e.message); } }
+          if (verb === 'Approve') await reloadParts();
+          await refreshReqCount();
+          toast(ok + ' ' + ({ Approve: 'approved', Reject: 'rejected', 'Send back': 'sent back' })[verb] + (bad.length ? ' · ' + bad.length + ' failed' : ''), !!bad.length);
+          await draw();
+          if (bad.length) alertBox(bad);
+        };
+        ap(bar, h('div', { class: 'card row', style: 'align-items:flex-end' }, filter,
+          h('button', { class: 'btn', onclick: () => { list.querySelectorAll('input.pick').forEach((c) => { c.checked = true; picked.add(+c.dataset.id); }); upd(); } }, 'Select all ' + rows.length),
+          h('button', { class: 'btn', onclick: () => { list.querySelectorAll('input.pick').forEach((c) => (c.checked = false)); picked.clear(); upd(); } }, 'Clear'),
+          count, h('div', { class: 'grow' }, note),
+          h('button', { class: 'btn ok', onclick: () => runAll((id) => api.approve(id, note.value.trim() || 'Batch approved', false), 'Approve') }, 'Approve selected'),
+          h('button', { class: 'btn', onclick: () => { if (!note.value.trim()) return toast('Say what needs changing in the note box', true); runAll((id) => api.requestChanges(id, note.value.trim()), 'Send back'); } }, 'Send back selected'),
+          h('button', { class: 'btn danger', onclick: () => { if (!note.value.trim()) return toast('Write a reason in the note box', true); runAll((id) => api.reject(id, note.value.trim()), 'Reject'); } }, 'Reject selected')),
+          h('p', { class: 'small muted' }, 'Approving in bulk skips any request whose number is already used — those need the “shared number” box on their own card.'));
+      } else if (filter) ap(bar, h('div', { class: 'card row' }, filter));
       list.innerHTML = '';
       if (!rows.length) { list.appendChild(h('div', { class: 'card empty' }, 'Nothing here.')); return; }
-      rows.forEach((r) => list.appendChild(requestCard(r, draw)));
+      rows.forEach((r) => list.appendChild(requestCard(r, draw, selectable ? (on) => { on ? picked.add(r.id) : picked.delete(r.id); upd(); } : null)));
     };
+    const alertBox = (bad) => { list.prepend(h('div', { class: 'card', style: 'border-color:var(--bad)' }, h('b', null, 'Not completed:'), bad.map((m) => h('div', { class: 'small' }, m)))); };
     draw();
   }
-  function requestCard(r, redraw) {
+  function requestCard(r, redraw, onPick) {
     const part = r.part_id ? st.byId.get(r.part_id) : null;
     const v = r.new_pn ? R.validate(r.new_pn) : null;
     const clash = r.new_pn ? (st.byNew.get(r.new_pn.toUpperCase()) || []).filter((p) => p.id !== r.part_id) : [];
     const oldClash = r.kind === 'new' && r.old_pn ? st.byOld.get(r.old_pn.toUpperCase()) : null;
     const card = h('div', { class: 'req' },
-      h('div', { class: 'head' }, h('b', null, '#' + r.id), h('span', { class: 'st ' + r.state }, r.state), h('b', null, r.kind === 'new' ? 'New part' : 'Change'),
-        h('span', { class: 'muted small' }, 'by ' + (r.submitted_by_email || '') + ' · ' + fmtDate(r.submitted_at))),
+      h('div', { class: 'head' }, onPick ? h('input', { type: 'checkbox', class: 'pick', 'data-id': r.id, onchange: (e) => onPick(e.target.checked) }) : null, h('b', null, '#' + r.id), h('span', { class: 'st ' + r.state }, r.state === 'changes_requested' ? 'sent back' : r.state), h('b', null, r.kind === 'new' ? 'New part' : 'Change'),
+        h('span', { class: 'muted small' }, 'by ' + (r.submitted_by_email || '') + ' · ' + fmtDate(r.submitted_at)), r.batch ? h('span', { class: 'pill' }, r.batch) : null),
       h('dl', { class: 'kv', style: 'margin-top:8px' },
         r.kind === 'change' && part ? [h('dt', null, 'Part'), h('dd', null, h('a', { href: '#/part/' + part.id, class: 'mono' }, (part.old_pn || '') + ' → ' + (part.new_pn || '—')))] : null,
         r.old_pn && r.kind === 'new' ? [h('dt', null, 'Old number'), h('dd', { class: 'mono' }, r.old_pn)] : null,
@@ -718,14 +1014,18 @@
         r.description != null ? [h('dt', null, 'Description'), h('dd', null, r.description)] : null,
         r.status_value ? [h('dt', null, 'Status →'), h('dd', null, status(r.status_value))] : null,
         r.justification ? [h('dt', null, 'Reason'), h('dd', null, r.justification)] : null,
-        r.reviewed_at && r.state !== 'withdrawn' ? [h('dt', null, 'Decision'), h('dd', null, (r.reviewed_by_email || '') + ' · ' + fmtDate(r.reviewed_at) + (r.review_note ? ' — ' + r.review_note : ''))] : null));
+        r.reviewed_at && !['withdrawn', 'changes_requested', 'submitted'].includes(r.state) ? [h('dt', null, 'Decision'), h('dd', null, (r.reviewed_by_email || '') + ' · ' + fmtDate(r.reviewed_at) + (r.review_note ? ' — ' + r.review_note : ''))] : null));
+    const hist = Array.isArray(r.history) ? r.history : [];
+    if (r.state === 'changes_requested') {
+      card.appendChild(h('div', { class: 'verdict warn' }, 'Sent back by ' + (r.reviewed_by_email || 'an approver') + ' · ' + fmtDate(r.reviewed_at) + ': ', h('span', { style: 'font-weight:400' }, r.review_note || '')));
+    }
     if (r.state === 'submitted') {
       if (v) card.appendChild(h('details', { open: !v.ok }, h('summary', { style: 'cursor:pointer' }, v.ok ? '✓ Number passes ENG-PRT-001' : '✗ Number has problems'), verdictBlock(v)));
       if (clash.length) card.appendChild(h('div', { class: 'verdict warn' }, 'Number already used by: ', clash.map((p) => h('a', { href: '#/part/' + p.id, class: 'mono', style: 'margin-right:8px' }, p.old_pn || p.new_pn))));
       if (oldClash) card.appendChild(h('div', { class: 'verdict bad' }, 'Old number is already in the catalogue → ', h('a', { href: '#/part/' + oldClash.id }, oldClash.new_pn || 'open')));
       const actions = h('div', { class: 'row', style: 'margin-top:10px' });
       if (atLeast('approver')) {
-        const note = h('input', { placeholder: 'Note (required to reject)' });
+        const note = h('input', { placeholder: 'Note — required to send back or reject' });
         const shared = h('input', { type: 'checkbox' });
         ap(actions, h('div', { class: 'grow' }, note),
           clash.length ? h('label', { class: 'small' }, shared, ' Shared number (same physical part)') : null,
@@ -733,15 +1033,56 @@
             await guard(() => api.approve(r.id, note.value.trim(), shared.checked), 'Approved — added to the catalogue');
             await reloadParts(); await refreshReqCount(); redraw();
           } }, 'Approve'),
+          h('button', { class: 'btn', title: 'Return this line to the submitter to fix', onclick: async () => {
+            if (!note.value.trim()) { note.focus(); return toast('Say what needs changing in the note box', true); }
+            await guard(() => api.requestChanges(r.id, note.value.trim()), 'Sent back to ' + (r.submitted_by_email || 'the submitter')); await refreshReqCount(); redraw();
+          } }, 'Request changes'),
           h('button', { class: 'btn danger', onclick: async () => {
-            if (!note.value.trim()) return toast('Write a reason in the note box', true);
+            if (!note.value.trim()) { note.focus(); return toast('Write a reason in the note box', true); }
             await guard(() => api.reject(r.id, note.value.trim()), 'Rejected'); await refreshReqCount(); redraw();
           } }, 'Reject'));
       }
       if (r.submitted_by === st.me.id) ap(actions, h('button', { class: 'btn', onclick: async () => { await guard(() => api.withdraw(r.id), 'Withdrawn'); await refreshReqCount(); redraw(); } }, 'Withdraw'));
       card.appendChild(actions);
     }
+    if (r.state === 'changes_requested' && r.submitted_by === st.me.id) card.appendChild(resubmitForm(r, redraw));
+    if (hist.length) card.appendChild(h('details', { style: 'margin-top:8px' }, h('summary', { class: 'small', style: 'cursor:pointer' }, 'History (' + hist.length + ')'),
+      hist.map((e) => h('div', { class: 'small', style: 'padding:3px 0;border-bottom:1px solid #eee' }, h('b', null, e.action.replace('_', ' ')), ' — ' + (e.by || '') + ' · ' + fmtDate(e.at),
+        e.note ? h('div', { class: 'muted' }, e.note) : null,
+        e.before ? h('div', { class: 'muted' }, 'Was: ', [e.before.old_pn, e.before.new_pn, e.before.description].filter(Boolean).join(' · ')) : null))));
     return card;
+  }
+
+  function resubmitForm(r, redraw) {
+    const fOld = h('input', { class: 'mono', value: r.old_pn || '', disabled: r.kind !== 'new' });
+    const fNew = h('input', { class: 'mono', value: r.new_pn || '' });
+    const fDesc = h('input', { value: r.description || '' });
+    const fWhy = h('input', { value: r.justification || '' });
+    const live = h('div');
+    const check = () => {
+      live.innerHTML = '';
+      const n = normPN(fNew.value);
+      if (!n) return;
+      const v = R.validate(n);
+      const used = (st.byNew.get(n.toUpperCase()) || []).filter((p) => p.id !== r.part_id);
+      ap(live, verdictBlock(v), used.length ? h('div', { class: 'verdict warn' }, 'Already used by ' + used.map((p) => p.old_pn || p.new_pn).join(', ')) : null);
+    };
+    fNew.addEventListener('input', () => { const v = normPN(fNew.value); if (v !== fNew.value) { const pos = fNew.selectionStart; fNew.value = v; fNew.setSelectionRange(pos, pos); } check(); });
+    const form = h('div', { class: 'stack', style: 'margin-top:10px;padding:12px;border:1px dashed var(--warn);border-radius:6px' },
+      h('b', null, 'Fix and resubmit'),
+      h('div', { class: 'row' }, h('label', { class: 'f' }, 'Old number', fOld), h('label', { class: 'f grow' }, 'New number', fNew)),
+      h('label', { class: 'f' }, 'Description', fDesc), h('label', { class: 'f' }, 'Reason / what you changed', fWhy), live,
+      h('div', { class: 'row' },
+        h('button', { class: 'btn primary', onclick: async () => {
+          const n = normPN(fNew.value);
+          if (n && !R.validate(n).ok) return toast('Fix the problems in red first', true);
+          if (r.kind === 'new' && (!n || !fDesc.value.trim())) return toast('A new part needs a number and a description', true);
+          await guard(() => api.resubmit(r.id, { old_pn: fOld.value.trim(), new_pn: n, description: fDesc.value.trim(), justification: fWhy.value.trim() }), 'Resubmitted for approval');
+          await refreshReqCount(); redraw();
+        } }, 'Resubmit'),
+        h('button', { class: 'btn', onclick: async () => { await guard(() => api.withdraw(r.id), 'Withdrawn'); await refreshReqCount(); redraw(); } }, 'Withdraw instead')));
+    check();
+    return form;
   }
 
   // ---------------------------------------------------------------- worklist
@@ -919,7 +1260,7 @@
           const replace = mode.value === 'replace';
           if (replace && st.parts.length && !confirm('Replace all ' + st.parts.length.toLocaleString() + ' parts with ' + rows.length.toLocaleString() + ' from the file? Notes on removed parts are deleted too.')) return;
           const n = await guard(() => api.importParts(rows, replace, (k) => toast(k.toLocaleString() + ' imported…')), 'Import finished');
-          toast(n.toLocaleString() + ' parts imported'); st.loaded = false; location.hash = '#/search'; render();
+          toast(n.toLocaleString() + ' parts imported'); st.loaded = false; go('#/search');
         } }, 'Import')), preview));
   }
   async function adminAudit(body) {
@@ -927,15 +1268,16 @@
     const rows = await api.audit(300);
     wrap.innerHTML = '';
     wrap.appendChild(h('div', { class: 'tablewrap' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['When', 'Who', 'Action', 'Part', 'Detail'].map((x) => h('th', null, x)))),
-      h('tbody', null, rows.map((a) => h('tr', { class: a.part_id ? 'click' : '', onclick: a.part_id ? () => (location.hash = '#/part/' + a.part_id) : null },
+      h('tbody', null, rows.map((a) => h('tr', { class: a.part_id ? 'click' : '', onclick: a.part_id ? () => (go('#/part/' + a.part_id)) : null },
         h('td', { class: 'small' }, fmtDate(a.at)), h('td', null, a.actor_email || ''), h('td', null, a.action + (a.request_id ? ' (req #' + a.request_id + ')' : '')),
         h('td', { class: 'pn' }, (a.old_pn || '') + (a.new_pn ? ' → ' + a.new_pn : '')),
         h('td', { class: 'small muted' }, a.part_id ? diffLine(a.before, a.after) : a.after ? JSON.stringify(a.after) : '')))))));
   }
 
   // ---------------------------------------------------------------- go
+  window.__portalStarted = true;
   document.addEventListener('keydown', (e) => {
-    if (e.key === '/' && !/input|textarea|select/i.test(document.activeElement.tagName)) { e.preventDefault(); location.hash = '#/search'; setTimeout(() => { const s = $('.searchbox'); if (s) s.focus(); }, 50); }
+    if (e.key === '/' && !/input|textarea|select/i.test(document.activeElement.tagName)) { e.preventDefault(); go('#/search'); setTimeout(() => { const s = $('.searchbox'); if (s) s.focus(); }, 50); }
   });
   render();
 })();

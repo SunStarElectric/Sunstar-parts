@@ -46,7 +46,11 @@
       history: async (partId) => ok(await sb.from('audit_log').select('*').eq('part_id', partId).order('at', { ascending: false })),
       audit: async (limit) => ok(await sb.from('audit_log').select('*').order('at', { ascending: false }).limit(limit || 200)),
       changesSince: async (iso) => ok(await sb.from('parts').select(PART_COLS).gte('updated_at', iso).order('updated_at', { ascending: false })),
-      submitRequest: async (r) => ok(await sb.from('requests').insert(r).select()),
+      submitRequest: async (r) => {
+        const list = Array.isArray(r) ? r : [r]; const out = [];
+        for (let i = 0; i < list.length; i += 500) out.push(...ok(await sb.from('requests').insert(list.slice(i, i + 500)).select()));
+        return out;
+      },
       requests: async (state) => {
         let q = sb.from('requests').select('*').order('submitted_at', { ascending: false }).limit(500);
         if (state) q = q.eq('state', state);
@@ -55,6 +59,8 @@
       approve: async (id, note, shared) => ok(await sb.rpc('approve_request', { p_id: id, p_note: note || null, p_allow_shared: !!shared })),
       reject: async (id, note) => ok(await sb.rpc('reject_request', { p_id: id, p_note: note })),
       withdraw: async (id) => ok(await sb.rpc('withdraw_request', { p_id: id })),
+      requestChanges: async (id, note) => ok(await sb.rpc('request_changes', { p_id: id, p_note: note })),
+      resubmit: async (id, f) => ok(await sb.rpc('resubmit_request', { p_id: id, p_old_pn: f.old_pn || '', p_new_pn: f.new_pn || '', p_description: f.description || '', p_justification: f.justification || '' })),
       profiles: async () => ok(await sb.from('profiles').select('*').order('email')),
       setRole: async (id, role) => ok(await sb.rpc('set_role', { p_user: id, p_role: role })),
       importParts: async (rows, replace, onProgress) => {
@@ -80,6 +86,12 @@
       { id: 'u-contrib', email: 'contributor@demo', full_name: 'Demo Contributor', role: 'contributor' },
       { id: 'u-viewer', email: 'viewer@demo', full_name: 'Demo Viewer', role: 'viewer' },
     ], seq: 1, user: null };
+    // Single-file demo: preload the code tables and catalogue on first open
+    if (!db.codes && window.DEMO_SEED) {
+      const t = new Date().toISOString();
+      db.codes = { id: 1, codes: window.DEMO_SEED.codes, revision: 'ENG-PRT-001 Rev A', updated_at: t };
+      window.DEMO_SEED.parts.forEach((r) => db.parts.push(Object.assign({ id: db.seq++, created_at: '2026-12-07T00:00:00Z', updated_at: '2026-12-07T00:00:00Z' }, r, { old_pn: r.old_pn || null, convention: r.convention || null, notes: r.notes || null })));
+    }
     const save = () => { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { /* storage full or blocked: keep in memory */ } };
     const id = () => db.seq++;
     const now = () => new Date().toISOString();
@@ -117,8 +129,8 @@
       changesSince: async (iso) => clone(db.parts.filter((p) => p.updated_at >= iso)),
       submitRequest: async (r) => {
         const m = need('contributor');
-        const row = Object.assign({ id: id(), state: 'submitted', submitted_by: m.id, submitted_by_email: m.email, submitted_at: now() }, r);
-        db.requests.unshift(row); save(); return [row];
+        const rows = (Array.isArray(r) ? r : [r]).map((x) => Object.assign({ id: id(), state: 'submitted', submitted_by: m.id, submitted_by_email: m.email, submitted_at: now() }, x));
+        rows.slice().reverse().forEach((row) => db.requests.unshift(row)); save(); return clone(rows);
       },
       requests: async (state) => {
         const m = need('viewer');
@@ -145,7 +157,7 @@
           part.status = r.status_value || (r.new_pn != null && part.status === 'Pending' ? 'Converted' : part.status);
           part.updated_at = now(); audit('update', part, before, clone(part), rid);
         }
-        Object.assign(r, { state: 'approved', reviewed_by: m.id, reviewed_by_email: m.email, reviewed_at: now(), review_note: note || null, part_id: part.id });
+        Object.assign(r, { state: 'approved', reviewed_by: m.id, reviewed_by_email: m.email, reviewed_at: now(), review_note: note || null, part_id: part.id, history: (r.history || []).concat([{ at: now(), by: m.email, action: 'approved', note: note || null }]) });
         save(); return part.id;
       },
       reject: async (rid, note) => {
@@ -153,10 +165,25 @@
         if (!note || !note.trim()) throw new Error('Give a reason when rejecting');
         const r = db.requests.find((x) => x.id === rid && x.state === 'submitted');
         if (!r) throw new Error('Request is not open');
-        Object.assign(r, { state: 'rejected', reviewed_by: m.id, reviewed_by_email: m.email, reviewed_at: now(), review_note: note }); save();
+        Object.assign(r, { state: 'rejected', reviewed_by: m.id, reviewed_by_email: m.email, reviewed_at: now(), review_note: note, history: (r.history || []).concat([{ at: now(), by: m.email, action: 'rejected', note }]) }); save();
+      },
+      requestChanges: async (rid, note) => {
+        const m = need('approver');
+        if (!note || !note.trim()) throw new Error('Say what needs changing');
+        const r = db.requests.find((x) => x.id === rid && x.state === 'submitted');
+        if (!r) throw new Error('Request is not open');
+        Object.assign(r, { state: 'changes_requested', reviewed_by: m.id, reviewed_by_email: m.email, reviewed_at: now(), review_note: note, history: (r.history || []).concat([{ at: now(), by: m.email, action: 'changes_requested', note }]) }); save();
+      },
+      resubmit: async (rid, f) => {
+        const m = me(); const r = db.requests.find((x) => x.id === rid && x.submitted_by === m.id && x.state === 'changes_requested');
+        if (!r) throw new Error('Only your own requests that were sent back can be resubmitted');
+        r.history = (r.history || []).concat([{ at: now(), by: m.email, action: 'resubmitted', before: { old_pn: r.old_pn, new_pn: r.new_pn, description: r.description } }]);
+        if (r.kind === 'new') r.old_pn = (f.old_pn || '').trim() || null;
+        r.new_pn = (f.new_pn || '').trim() || null; r.description = (f.description || '').trim() || null;
+        r.justification = (f.justification || '').trim() || r.justification; r.state = 'submitted'; r.submitted_at = now(); save();
       },
       withdraw: async (rid) => {
-        const m = me(); const r = db.requests.find((x) => x.id === rid && x.submitted_by === m.id && x.state === 'submitted');
+        const m = me(); const r = db.requests.find((x) => x.id === rid && x.submitted_by === m.id && ['submitted', 'changes_requested'].includes(x.state));
         if (!r) throw new Error('Only your own open requests can be withdrawn');
         r.state = 'withdrawn'; save();
       },
