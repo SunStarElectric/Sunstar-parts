@@ -6,6 +6,8 @@
   const R = window.Rules;
   const cfg = window.PORTAL_CONFIG || {};
 
+  const IMG = Object.assign({ logo: 'img/sunstar-logo.png', stacked: 'img/sunstar-logo-stacked.png', mark: 'img/sunstar-mark.png' }, window.PORTAL_IMAGES || {});
+
   // ---------------------------------------------------------------- state
   const st = {
     me: null, codes: null, codesRow: null, parts: [], byId: new Map(), noteCount: new Map(),
@@ -151,14 +153,24 @@
     ['bulk', 'Bulk Lookup', 'viewer'], ['bulkadd', 'Bulk Add', 'contributor'], ['requests', 'Requests', 'contributor'], ['worklist', 'Worklist', 'viewer'],
     ['codes', 'Code Reference', 'viewer'], ['exports', 'Exports', 'viewer'], ['admin', 'Admin', 'admin'],
   ];
+  function brandBar(withUser) {
+    const initials = st.me ? (st.me.full_name || st.me.email).split(/[\s@.]+/).filter(Boolean).slice(0, 2).map((x) => x[0].toUpperCase()).join('') : '';
+    return h('header', { class: 'topbar' },
+      h('div', { class: 'inner' },
+        h('a', { class: 'brand', href: '#/search', title: 'Part Number Portal home' },
+          h('img', { src: IMG.logo, alt: 'Sun-Star Electric, Inc.', class: 'brand-logo' }),
+          h('span', { class: 'brand-divider' }),
+          h('span', { class: 'brand-app' }, h('b', null, 'Part Number Portal'), h('small', null, 'ENG-PRT-001 · Engineering'))),
+        withUser && st.me ? h('div', { class: 'userbox' },
+          h('span', { class: 'avatar', title: st.me.email }, initials),
+          h('span', { class: 'who' }, h('b', null, st.me.full_name || st.me.email), h('small', null, st.me.role)),
+          h('button', { class: 'btn small', onclick: () => go('#/account') }, 'Account'),
+          h('button', { class: 'btn small', onclick: () => api.signOut() }, 'Sign out')) : null),
+      h('div', { class: 'brand-rule' }));
+  }
   function shell(route) {
     const app = $('#app'); app.innerHTML = '';
-    app.appendChild(h('div', { class: 'topbar' }, h('div', { class: 'inner' },
-      h('div', { class: 'brand' }, 'SUN-STAR ELECTRIC', h('small', null, 'Part Number Portal · ENG-PRT-001')),
-      st.me && h('div', { class: 'userbox' },
-        h('span', null, st.me.full_name || st.me.email), h('span', { class: 'role' }, st.me.role),
-        h('button', { onclick: () => (go('#/account')) }, 'Account'),
-        h('button', { onclick: () => api.signOut() }, 'Sign out')))));
+    app.appendChild(brandBar(true));
     if (api.mode === 'demo') app.appendChild(h('div', { class: 'demo-banner' }, 'Demo mode — data is stored in this browser only. Add your Supabase details to js/config.js to go live.'));
     if (st.me && atLeast('viewer')) {
       app.appendChild(h('nav', { class: 'tabs' }, h('div', { class: 'inner' },
@@ -166,7 +178,7 @@
           k === 'requests' ? h('span', { class: 'badge', id: 'reqbadge', style: st.openReq ? '' : 'display:none' }, st.openReq) : null)))));
     }
     const main = h('main'); app.appendChild(main);
-    app.appendChild(h('footer', null, 'Sun-Star Electric — Engineering — Internal Use · Numbering per ' + ((st.codesRow && st.codesRow.revision) || 'ENG-PRT-001')));
+    app.appendChild(h('footer', null, h('img', { src: IMG.mark, alt: '', class: 'footer-mark' }), h('span', null, 'Sun-Star Electric, Inc. — An Employee Owned Company · Engineering · Internal Use · Numbering per ' + ((st.codesRow && st.codesRow.revision) || 'ENG-PRT-001'))));
     return main;
   }
 
@@ -247,27 +259,35 @@
       } catch (err) { msg.textContent = err.message; msg.style.color = 'var(--bad)'; }
       btn.disabled = false;
     } }, h('label', { class: 'f' }, 'Email', email), pwRow, btn, toggle, msg);
-    app.appendChild(h('div', { class: 'topbar' }, h('div', { class: 'inner' }, h('div', { class: 'brand' }, 'SUN-STAR ELECTRIC', h('small', null, 'Part Number Portal')))));
     if (api.mode === 'demo') {
       app.appendChild(h('div', { class: 'demo-banner' }, 'Demo mode — pick a role below, or sign in as admin@demo, approver@demo, contributor@demo or viewer@demo (any password).'));
       form.appendChild(h('div', { style: 'border-top:1px solid var(--line);padding-top:12px' }, h('div', { class: 'small muted', style: 'margin-bottom:6px' }, 'Demo — sign in as:'),
         h('div', { class: 'row' }, ['admin', 'approver', 'contributor', 'viewer'].map((r) => h('button', { type: 'button', class: 'btn small', onclick: () => api.signIn(r + '@demo', 'x').catch((e) => (msg.textContent = e.message)) }, r[0].toUpperCase() + r.slice(1))))));
     }
-    app.appendChild(h('div', { class: 'login' }, h('div', { class: 'card' }, h('h1', null, 'Sign in'), h('p', { class: 'sub' }, 'Internal use only. Accounts are issued by Engineering.'), form)));
+    app.appendChild(loginFrame(h('h1', null, 'Sign in'), h('p', { class: 'sub' }, 'Internal use only. Accounts are issued by Engineering.'), form));
     email.focus();
   }
   function viewSetPassword() {
     const app = $('#app'); app.innerHTML = '';
     const p1 = h('input', { type: 'password', autocomplete: 'new-password' }), p2 = h('input', { type: 'password', autocomplete: 'new-password' });
     const msg = h('p', { class: 'small' });
-    app.appendChild(h('div', { class: 'topbar' }, h('div', { class: 'inner' }, h('div', { class: 'brand' }, 'SUN-STAR ELECTRIC', h('small', null, 'Part Number Portal')))));
-    app.appendChild(h('div', { class: 'login' }, h('div', { class: 'card' }, h('h1', null, 'Set your password'),
+    app.appendChild(loginFrame(h('h1', null, 'Set your password'),
       formBox({ class: 'stack', onsubmit: async (e) => {
         e.preventDefault();
         if (p1.value.length < 10) { msg.textContent = 'Use at least 10 characters.'; return; }
         if (p1.value !== p2.value) { msg.textContent = 'The two passwords do not match.'; return; }
         try { await api.updatePassword(p1.value); go('#/search'); toast('Password saved'); } catch (err) { msg.textContent = err.message; }
-      } }, h('label', { class: 'f' }, 'New password', p1), h('label', { class: 'f' }, 'Repeat password', p2), h('button', { class: 'btn primary' }, 'Save password'), msg))));
+      } }, h('label', { class: 'f' }, 'New password', p1), h('label', { class: 'f' }, 'Repeat password', p2), h('button', { class: 'btn primary' }, 'Save password'), msg)));
+  }
+  function loginFrame(...kids) {
+    return h('div', { class: 'login-page' },
+      h('img', { src: IMG.mark, alt: '', class: 'login-watermark' }),
+      h('div', { class: 'login' },
+        h('div', { class: 'login-card' },
+          h('div', { class: 'login-head' }, h('img', { src: IMG.stacked, alt: 'Sun-Star Electric, Inc. — An Employee Owned Company', class: 'login-logo' })),
+          h('div', { class: 'brand-rule' }),
+          h('div', { class: 'login-body' }, h('div', { class: 'login-app' }, 'Part Number Portal'), kids)),
+        h('p', { class: 'login-foot' }, 'Sun-Star Electric, Inc. · Engineering · Internal Use')));
   }
   function viewPendingAccess() {
     const main = shell('');
