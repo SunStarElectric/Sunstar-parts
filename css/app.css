@@ -124,3 +124,4 @@ mark { background: #FFE58F; padding: 0; }
 .guide b { font-family: Consolas, monospace; }
 footer { text-align: center; color: var(--muted); font-size: 12px; padding: 20px; }
 @media print { nav.tabs, .userbox, .no-print { display: none !important; } .tablewrap { max-height: none; overflow: visible; } }
+.st.changes_requested { background: var(--warn-lt); color: var(--warn); }
