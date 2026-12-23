@@ -5,11 +5,23 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>Sun-Star Electric | Part Number Portal</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23C8102E'/%3E%3Ctext x='16' y='22' font-family='Arial' font-weight='700' font-size='15' fill='white' text-anchor='middle'%3ESS%3C/text%3E%3C/svg%3E">
+<link rel="icon" type="image/png" href="img/favicon-64.png">
+<link rel="apple-touch-icon" href="img/apple-touch-icon.png">
+<meta name="theme-color" content="#CD3133">
 <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
 <div id="app"><div class="loading">Loading…</div></div>
+<script>
+setTimeout(function () {
+  if (window.__portalStarted) return;
+  document.getElementById('app').innerHTML = '<div style="max-width:620px;margin:10vh auto;font:15px Arial;background:#fff;border:1px solid #ddd;border-radius:6px;padding:24px">' +
+    '<h2 style="color:#CD3133;margin-top:0">The portal could not start</h2>' +
+    '<p>The page loaded but its script files did not. This almost always means it was opened from <b>inside the zip</b>.</p>' +
+    '<ol><li>Right-click the zip → <b>Extract All…</b></li><li>Open the extracted <b>site</b> folder and double-click <b>index.html</b>.</li></ol>' +
+    '<p style="color:#666">Or use <b>SunStar-Part-Portal-DEMO.html</b>, which is a single file with everything built in.</p></div>';
+}, 4000);
+</script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
 <script src="js/config.js"></script>
 <script src="js/rules.js"></script>
