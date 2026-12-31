@@ -115,6 +115,7 @@
       const f = { label: 'Variant', value: v, meaning: variantMeaning(v), ok: true };
       if (v.length > L().variant_max_len) { issues.push(err(`Variant ${v} is longer than 4 characters`)); f.ok = false; }
       if (SUFFIX_A.includes(v) || v === 'DLX') { issues.push(err(`Variant ${v} is a suffix code; S, R, L, C and BLNK are never variants (§6.2)`)); f.ok = false; }
+      if (/^X\d{3}$/.test(v)) { issues.push(err(`${v} looks like an ETO sequence — ETO sequences are only used on Convention C motors, never as a variant (§9.5)`)); f.ok = false; }
       if (/^\d+[DHWL]$/.test(v) && !DIM_VAR.test(v)) { issues.push(err(`Dimension variant ${v} must be 3 digits + letter (e.g. 175D)`)); f.ok = false; }
       if (S.mats[v] && convention === 'A') issues.push(warn(`Variant ${v} is also a material code; confirm it is not the Spec`));
       fields.push(f);
@@ -222,32 +223,68 @@
   }
 
   // ---------- Convention C ----------
+  // [Family][Size]-[HP][Phase][Hz]-[Volt/Pole]-[Construction opt]-[ETO X### opt]-[Suffix opt]
+  const ETO_RE = /^X\d{3}$/;
+  function parseC(n) {
+    const m = (n || '').trim().match(/^([A-Z])(\d{2})-(\d{3})(\d)(\d{2})-([0-9A-Z]{4})((?:-[A-Z0-9]+)*)$/);
+    if (!m) return null;
+    const [, fam, size, hp, ph, hz, vp, tail] = m;
+    const toks = tail ? tail.slice(1).split('-') : [];
+    const out = { fam, size, hp, ph, hz, vp, construction: null, eto: null, suffix: null, extra: [], order: [] };
+    toks.forEach((t) => {
+      if (/^X\d*$/.test(t) || t === 'ETO') { out.order.push('eto'); if (out.eto == null) out.eto = t; else out.extra.push(t); }
+      else if (['S', 'R', 'L', 'DLX'].includes(t)) { out.order.push('suffix'); if (out.suffix == null) out.suffix = t; else out.extra.push(t); }
+      else { out.order.push('construction'); if (out.construction == null) out.construction = t; else out.extra.push(t); }
+    });
+    const head = [fam + size, hp + ph + hz, vp].concat(out.construction ? [out.construction] : []).join('-');
+    out.base = head;                                    // every field before X###
+    out.catalog = out.suffix && out.eto ? head + '-' + out.suffix : head + (out.suffix && !out.eto ? '-' + out.suffix : '');
+    return out;
+  }
   function validateC(n) {
     const issues = [], fields = [];
-    const m = n.match(/^([A-Z])(\d{2})-(\d{3})(\d)(\d{2})-([0-9K]{4})(?:-([A-Z0-9]{2,4}))?(?:-([A-Z]{1,3}))?$/);
-    if (!m) return { issues: [err('Does not match [Family][Size]-[HHH][Phase][Hz]-[VoltPole]-[Construction]-[Suffix]')], fields };
-    let [, fam, size, hp, ph, hz, vp, con, suf] = m;
-    if (con && !suf && ['S', 'R', 'L'].includes(con)) { suf = con; con = null; }
+    const p = parseC(n);
+    if (!p) return { issues: [err('Does not match [Family][Size]-[HHH][Phase][Hz]-[Volt/Pole]-[Construction]-[ETO]-[Suffix]')], fields };
+    const { fam, size, hp, ph, hz, vp } = p;
     const famOk = (C.c_families || []).includes(fam);
     fields.push({ label: 'Family', value: fam, meaning: name('famA', fam) || '?', ok: famOk });
-    if (!famOk) issues.push(err(`Family ${fam} is not eligible for Convention C (B, C and U are excluded)`));
+    if (!famOk) issues.push(err(`Family ${fam} is not eligible for Convention C (only A, D, H, M, R, S; B, C and U are excluded)`));
     fields.push({ label: 'Size', value: size, meaning: name('sizes', size) || 'Not in A.2', ok: !!S.sizes[size] });
-    if (!S.sizes[size]) issues.push(err(`Size ${size} is not in A.2`));
+    if (!S.sizes[size]) issues.push(err(`Size ${size} is not an authorized size (A.2)`));
     fields.push({ label: 'HP', value: hp, meaning: +hp + ' HP', ok: true });
-    fields.push({ label: 'Phase', value: ph, meaning: ph + '-phase', ok: ph === '1' || ph === '3' });
-    if (ph !== '1' && ph !== '3') issues.push(err('Phase must be 1 or 3'));
+    const phOk = ph === '1' || ph === '3';
+    fields.push({ label: 'Phase', value: ph, meaning: ph + '-phase', ok: phOk });
+    if (!phOk) issues.push(err('Phase must be 1 or 3'));
+    // §9: "a 2-digit value in Hertz (usually 50 or 60)" — other values are legal but flagged
     fields.push({ label: 'Frequency', value: hz, meaning: hz + ' Hz', ok: true });
-    if (hz !== '50' && hz !== '60') issues.push(warn(`Frequency ${hz} Hz is unusual (normally 50 or 60)`));
+    if (hz !== '50' && hz !== '60') issues.push(warn(`Frequency ${hz} Hz is unusual — the standard says usually 50 or 60; confirm it is right`));
     fields.push({ label: 'Volt/Pole', value: vp, meaning: describeSpec(vp) || 'Malformed', ok: !!S.elec[vp] });
     if (!ELEC_FMT.test(vp)) issues.push(err(`Volt/pole ${vp} is malformed`));
     else if (!S.elec[vp]) issues.push(err(`Volt/pole ${vp} is not listed in A.6`));
-    if (con) {
-      fields.push({ label: 'Construction', value: con, meaning: name('cons', con) || 'Not a listed code', ok: !!S.cons[con] });
-      if (!S.cons[con]) issues.push(err(`Construction ${con} is not a listed code (CAN, 75C, KIT, ALUM, HYB)`));
+    if (p.construction) {
+      const c = p.construction, ok = !!S.cons[c] && c.length <= (L().construction_max || 4) && c[0] !== 'X';
+      fields.push({ label: 'Construction', value: c, meaning: name('cons', c) || 'Not a listed code', ok });
+      if (!ok) issues.push(err(`Construction ${c} is not a listed code (${(C.construction || []).map((x) => x.code).join(', ')})`));
     }
-    if (suf) {
-      fields.push({ label: 'Suffix', value: suf, meaning: name('suffixes', suf) || suf, ok: ['S', 'R', 'L'].includes(suf) });
-      if (!['S', 'R', 'L'].includes(suf)) issues.push(err(`Suffix ${suf} is not allowed on motors (S, R, L)`));
+    if (p.eto != null) {
+      const e = p.eto;
+      const ok = ETO_RE.test(e) && e !== 'X000';
+      fields.push({ label: 'ETO', value: e, meaning: ok ? 'Engineer-to-order build #' + +e.slice(1) + ' of this base' : 'Invalid ETO sequence', ok });
+      if (e === 'ETO') issues.push(err('Old-style “-ETO” — ETO builds use an issued sequence X001–X999 (§9.5)'));
+      else if (e === 'X000') issues.push(err('X000 is not a valid ETO sequence (X001–X999)'));
+      else if (!ETO_RE.test(e)) issues.push(err(`ETO sequence ${e} must be X + 3 digits (X001–X999)`));
+    }
+    if (p.suffix) {
+      const ok = ['S', 'R', 'L'].includes(p.suffix);
+      fields.push({ label: 'Suffix', value: p.suffix, meaning: ((C.c_suffixes || []).find((x) => x.code === p.suffix) || {}).name || p.suffix, ok });
+      if (!ok) issues.push(err(`Suffix -${p.suffix} is not used on motors (-S, -R, -L; -DLX is for AC control boxes)`));
+    }
+    p.extra.forEach((t) => { fields.push({ label: 'Extra', value: t, meaning: 'Unexpected field', ok: false }); issues.push(err(`Unexpected field ${t}`)); });
+    // order: construction → ETO → suffix
+    const rank = { construction: 0, eto: 1, suffix: 2 };
+    for (let i = 1; i < p.order.length; i++) if (rank[p.order[i]] < rank[p.order[i - 1]]) {
+      issues.push(err(p.order[i] === 'eto' && p.order[i - 1] === 'suffix' ? 'The ETO sequence comes before the suffix (…-X001-R, not …-R-X001)' : p.order[i] === 'construction' ? 'The construction code comes right after Volt/Pole, before the ETO sequence and suffix' : 'Fields are out of order: [Construction]-[ETO]-[Suffix]'));
+      break;
     }
     return { issues, fields };
   }
@@ -364,7 +401,7 @@
       return [v.family, v.type, v.size, v.material].concat(vars.slice(0, 2)).filter(Boolean).join('-');
     }
     if (conv === 'C') {
-      return [(v.family || '') + (v.size || ''), (v.hp || '') + (v.phase || '') + (v.hz || ''), v.voltpole, v.construction, v.suffix].filter(Boolean).join('-');
+      return [(v.family || '') + (v.size || ''), (v.hp || '') + (v.phase || '') + (v.hz || ''), v.voltpole, v.construction, v.eto, v.suffix].filter(Boolean).join('-');
     }
     if (conv === 'ACC') return ['AC', v.type, v.size, v.material, v.suffix].filter(Boolean).join('-');
     return '';
@@ -402,13 +439,74 @@
       get('Variant').forEach((x) => parts.push(x.meaning === 'Variant (engineering-assigned)' ? x.value : x.meaning));
     } else if (r.convention === 'C') {
       const fam = get('Family')[0], size = get('Size')[0], hp = get('HP')[0], ph = get('Phase')[0], hz = get('Frequency')[0], vp = get('Volt/Pole')[0];
+      if (!fam || !size || !hp || !ph || !hz || !vp) return '';
       parts.push('Motor', size.value.replace(/^0/, '') + '" ' + fam.meaning, hp.meaning, ph.meaning + ' ' + hz.meaning, (vp.meaning || '').replace('Voltage/pole: ', ''));
       const con = get('Construction')[0]; if (con) parts.push(con.meaning);
-      const suf = get('Suffix')[0]; if (suf) parts.push(suf.meaning);
+      const eto = get('ETO')[0]; if (eto) parts.push('ETO ' + eto.value);
+      const suf = get('Suffix')[0]; if (suf) parts.push(suf.meaning.split(' (')[0]);
     }
     return parts.filter(Boolean).join(' - ');
   }
 
-  const api = { load, validate, classify, assemble, encode, ENC, gauge, voltToken, voltPole, vpnClean, orderVariants, variantCategory, CAT_NAME, kitsFor, familyPrefix, suggestDescription, sizeMeaning, describeSpec, specOk, get codes() { return C; } };
+
+  // ---------- ETO (§9.5 / A.11) helpers — mirror public.eto_normalize in the database ----------
+  const eto = {
+    // opts: [{code, params:{}}]; defs: eto_options rows
+    normalize(opts, defs) {
+      const byCode = Object.fromEntries((defs || []).map((d) => [d.code, d]));
+      const seen = new Set();
+      return (opts || []).map((o) => ({ code: String(o.code || '').toUpperCase(), params: o.params || {} }))
+        .sort((a, b) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0))
+        .map((o) => {
+          const d = byCode[o.code];
+          if (!d) throw new Error('Unknown ETO option ' + o.code);
+          if (seen.has(o.code)) throw new Error('Option ' + o.code + ' is listed twice');
+          seen.add(o.code);
+          const params = {};
+          (d.params || []).forEach((p) => {
+            let v = o.params[p.key];
+            if (p.type === 'bool' && (v == null || v === '')) v = false;
+            if (v == null || v === '') { if (p.required !== false) throw new Error(d.label + ' needs a value for ' + p.label); return; }
+            if (p.type === 'number' || p.type === 'int') {
+              const step = +p.step || 1; const n = +v;
+              if (!isFinite(n)) throw new Error(d.label + ': ' + p.label + ' must be a number');
+              v = +(Math.round(n / step) * step).toFixed(6);
+            } else if (p.type === 'bool') v = ['TRUE', 'Y', 'YES', '1'].includes(String(v).toUpperCase());
+            else v = String(v).trim().toUpperCase();
+            params[p.key] = v;
+          });
+          const sorted = {}; Object.keys(params).sort().forEach((k) => (sorted[k] = params[k]));
+          return { code: o.code, params: sorted };
+        });
+    },
+    key(set) { return JSON.stringify((set || []).map((o) => [o.code, Object.keys(o.params || {}).sort().map((k) => [k, o.params[k]])])); },
+    codesKey(set) { return (set || []).map((o) => o.code).join('+'); },
+    text(o, d) {
+      if (!d) return o.code;
+      return String(d.desc_template || d.label).replace(/\{(\w+)(\?([^}]*))?\}/g, (m, k, q, txt) => {
+        const v = (o.params || {})[k];
+        if (q) return v ? txt : '';
+        return v == null ? '' : String(v);
+      }).replace(/\s+/g, ' ').trim();
+    },
+    describe(baseDesc, set, defs) {
+      const byCode = Object.fromEntries((defs || []).map((d) => [d.code, d]));
+      return [baseDesc].concat((set || []).map((o) => eto.text(o, byCode[o.code]))).filter(Boolean).join('; ');
+    },
+    // Catalog-review flag: 3+ orders or 2+ distinct customers within 24 months, active, not rejected in the last 12 months
+    reviewFlag(e, usage, reviews, now) {
+      now = now || Date.now();
+      if (!['issued', 'method_released'].includes(e.status)) return null;
+      const since = now - 730 * 864e5;
+      const u = (usage || []).filter((x) => x.eto_id === e.id && new Date(x.order_date || x.entered_at).getTime() >= since);
+      const cust = new Set(u.map((x) => (x.customer || '').trim().toUpperCase()).filter(Boolean));
+      const rej = (reviews || []).filter((r) => r.eto_id === e.id && r.decision === 'reject' && new Date(r.at).getTime() >= now - 365 * 864e5);
+      if (rej.length) return null;
+      if (u.length >= 3 || cust.size >= 2) return { orders: u.length, customers: cust.size };
+      return null;
+    },
+  };
+
+  const api = { eto, load, validate, parseC, classify, assemble, encode, ENC, gauge, voltToken, voltPole, vpnClean, orderVariants, variantCategory, CAT_NAME, kitsFor, familyPrefix, suggestDescription, sizeMeaning, describeSpec, specOk, get codes() { return C; } };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.Rules = api;
 })(typeof window !== 'undefined' ? window : globalThis);

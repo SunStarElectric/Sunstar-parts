@@ -124,6 +124,7 @@
     const list = await api.loadParts((n) => { const el = $('#loadcount'); if (el) el.textContent = n.toLocaleString() + ' parts loaded…'; });
     indexParts(list);
     try { st.noteCount = new Map(); (await api.noteCounts()).forEach((n) => st.noteCount.set(n.part_id, (st.noteCount.get(n.part_id) || 0) + 1)); } catch (e) { /* notes optional */ }
+    await loadEto();
     await refreshReqCount();
     st.loaded = true;
   }
@@ -149,7 +150,7 @@
 
   // ---------------------------------------------------------------- layout
   const NAV = [
-    ['search', 'Search', 'viewer'], ['builder', 'Number Builder', 'viewer'], ['validate', 'Validator', 'viewer'],
+    ['search', 'Search', 'viewer'], ['builder', 'Number Builder', 'viewer'], ['eto', 'ETO Lookup', 'viewer'], ['validate', 'Validator', 'viewer'],
     ['bulk', 'Bulk Lookup', 'viewer'], ['bulkadd', 'Bulk Add', 'contributor'], ['requests', 'Requests', 'contributor'], ['worklist', 'Worklist', 'viewer'],
     ['codes', 'Code Reference', 'viewer'], ['exports', 'Exports', 'viewer'], ['admin', 'Admin', 'admin'],
   ];
@@ -221,7 +222,7 @@
       if (atLeast('admin') && route !== 'admin') main.appendChild(h('div', { class: 'card', style: 'border-color:var(--warn)' }, h('b', null, 'Setup not finished. '), 'Import the standard code tables and the parts list on ', h('a', { href: '#/admin' }, 'Admin → Import'), '.'));
       else if (!atLeast('admin')) { main.appendChild(h('div', { class: 'card' }, h('h1', null, 'The portal is not set up yet'), h('p', null, 'An admin needs to import the standard code tables. Check back soon.'))); return; }
     }
-    const views = { search: viewSearch, part: viewPart, builder: viewBuilder, validate: viewValidate, bulk: viewBulk, bulkadd: viewBulkAdd, requests: viewRequests, worklist: viewWorklist, codes: viewCodes, exports: viewExports, admin: viewAdmin };
+    const views = { eto: viewEto, search: viewSearch, part: viewPart, builder: viewBuilder, validate: viewValidate, bulk: viewBulk, bulkadd: viewBulkAdd, requests: viewRequests, worklist: viewWorklist, codes: viewCodes, exports: viewExports, admin: viewAdmin };
     const fn = views[route] || viewSearch;
     const navItem = NAV.find((n) => n[0] === route);
     if (navItem && !atLeast(navItem[2])) { main.appendChild(h('div', { class: 'card' }, 'Your role does not include this page.')); return; }
@@ -344,9 +345,20 @@
       });
       const { terms, list } = runSearch(s.q, s.status, s.conv);
       results.innerHTML = '';
+      const qU = s.q.trim().toUpperCase();
+      const etoHits = qU && !st.etoError ? st.eto.numbers.filter((e) => terms.every((t) => e._hay.includes(t))).sort((a, b) => (a.full_pn.toUpperCase() === qU ? -1 : b.full_pn.toUpperCase() === qU ? 1 : a.full_pn.localeCompare(b.full_pn))) : [];
+      if (etoHits.length) {
+        const ex = etoHits[0].full_pn.toUpperCase() === qU ? etoHits[0] : null;
+        results.appendChild(h('div', { class: 'card', style: 'border-left:4px solid var(--yellow)' },
+          ex ? h('div', { class: 'row', style: 'align-items:center;margin-bottom:8px' }, h('div', { class: 'grow' }, h('div', { class: 'small muted' }, 'ETO number'), h('div', { class: 'bignum', style: 'border:0;padding:4px 0;background:none' }, ex.full_pn),
+              ex.status === 'cataloged' ? h('div', { class: 'verdict good' }, 'Replaced by ', h('b', null, ex.catalog_pn)) : h('div', null, ex.description, ' ', etoStatus(ex.status))),
+            copyBtn(ex.status === 'cataloged' ? ex.catalog_pn : ex.full_pn), h('a', { class: 'btn', href: '#/eto/' + ex.id }, 'Details')) : null,
+          h('b', null, 'ETO numbers (' + etoHits.length + ')'), h('div', { style: 'margin-top:8px' }, etoTable(etoHits.slice(0, 20)))));
+      }
       const exact = s.q.trim() && list.length && ((list[0].old_pn || '').toUpperCase() === s.q.trim().toUpperCase() || (list[0].new_pn || '').toUpperCase() === s.q.trim().toUpperCase());
       if (exact) results.appendChild(resultCallout(list[0]));
       results.appendChild(h('p', { class: 'small muted' }, (s.q.trim() ? list.length.toLocaleString() + ' match' + (list.length === 1 ? '' : 'es') : 'Showing the full catalogue, sorted by old part number') + (list.length > s.shown ? ' · showing first ' + s.shown : '')));
+      if (!list.length && etoHits.length) return;
       if (!list.length) {
         results.appendChild(h('div', { class: 'card empty' }, h('p', null, 'No part matches “' + s.q + '”.'),
           h('p', null, h('a', { href: '#/builder' }, 'Build a number for it in the Number Builder'), ' · ', h('a', { href: '#/validate?n=' + encodeURIComponent(s.q.trim()) }, 'Check it in the Validator'))));
@@ -625,6 +637,8 @@
       await refreshReqCount();
       b.old_pn = ''; b.why = ''; b.descTouched = false; oldIn.value = ''; whyIn.value = '';
     });
+    const etoCard = h('div', { class: 'card', style: 'display:none;border-left:4px solid var(--yellow)' });
+    out.appendChild(etoCard);
     const currentNumber = () => R.assemble(b.conv, b[b.conv]);
     function update() {
       const pn = currentNumber();
@@ -634,6 +648,13 @@
       if (!pn) { submitNote.textContent = 'Fill in the fields to build a number.'; return; }
       const v = R.validate(pn);
       verdict.appendChild(verdictBlock(v));
+      etoCard.style.display = 'none'; etoCard.innerHTML = '';
+      if (b.conv === 'C' && v.ok) {
+        etoCard.style.display = '';
+        ap(etoCard, h('h2', { style: 'margin-top:0' }, 'Engineer-to-order?'),
+          h('p', { class: 'small muted' }, 'If this build differs from the catalog motor — long leads, heat detector, wye-delta, seals, materials, thrust, or a non-catalog rating — it gets an ETO number on this base (§9.5).'),
+          h('button', { class: 'btn primary', onclick: () => { st.etoForm = null; go('#/eto?base=' + encodeURIComponent(pn)); } }, 'Get an ETO number for ' + pn));
+      }
       const exact = st.byNew.get(pn.toUpperCase()) || [];
       if (exact.length) catalogue.appendChild(h('div', { class: 'verdict bad' }, 'This number already exists: ', exact.map((p) => h('a', { href: '#/part/' + p.id, class: 'mono', style: 'margin-right:8px' }, (p.old_pn || 'new') + ' · ' + p.description))));
       else if (v.convention) catalogue.appendChild(h('div', { class: 'verdict good' }, '✓ Not in use — no collision'));
@@ -685,6 +706,7 @@
         const v = R.validate(list[0]);
         const ex = st.byNew.get(list[0].toUpperCase()) || [];
         out.appendChild(h('div', { class: 'card' }, h('div', { class: 'bignum' }, list[0], copyBtn(list[0])), verdictBlock(v),
+          st.etoByFull && st.etoByFull.get(list[0].toUpperCase()) ? (() => { const e = st.etoByFull.get(list[0].toUpperCase()); return h('p', null, 'In the ETO register: ', h('a', { href: '#/eto/' + e.id }, e.full_pn), ' ', etoStatus(e.status), e.catalog_pn ? [' — replaced by ', h('b', null, e.catalog_pn)] : ''); })() : null,
           h('p', null, ex.length ? ['In the catalogue: ', ex.map((p) => h('a', { href: '#/part/' + p.id, class: 'mono', style: 'margin-right:8px' }, (p.old_pn || 'new') + ' → ' + p.new_pn))] : h('span', { class: 'muted' }, 'Not in the catalogue.')),
           v.ok ? h('p', { class: 'small muted' }, 'Suggested description: ', R.suggestDescription(list[0])) : null));
         return;
@@ -1121,13 +1143,30 @@
     main.appendChild(h('h1', null, 'Worklist'));
     main.appendChild(h('p', { class: 'sub' }, 'Everything still open in the catalogue. Open a part to add a note or request its fix.'));
     const sets = worklistSets();
+    const etoSets = {
+      eto_method: { label: 'ETO: method needed', hint: 'ETO numbers Sales has issued that still need a method — oldest first. Open one and mark the method released.',
+        list: st.eto.numbers.filter((e) => e.status === 'issued').sort((a, b) => (a.requested_at || '').localeCompare(b.requested_at || '')),
+        issue: (e) => 'Issued ' + fmtDate(e.requested_at) + (e.requested_by_email ? ' by ' + e.requested_by_email : '') },
+      eto_review: { label: 'ETO: catalog review', hint: 'Active ETOs with 3+ orders or 2+ customers in 24 months. Accept into the catalog, or keep as ETO (hidden for 12 months).',
+        list: st.eto.numbers.filter((e) => e._flag).sort((a, b) => b._flag.orders - a._flag.orders),
+        issue: (e) => e._flag.orders + ' orders · ' + e._flag.customers + ' customers' },
+    };
     const tiles = h('div', { class: 'row', style: 'margin-bottom:14px' });
     const body = h('div');
     ap(main, tiles, body);
     const draw = () => {
       tiles.innerHTML = ''; body.innerHTML = '';
       Object.entries(sets).forEach(([k, s]) => tiles.appendChild(h('div', { class: 'stat' + (st.worklist === k ? ' on' : ''), onclick: () => { st.worklist = k; draw(); } }, h('b', null, s.list.length.toLocaleString()), h('span', null, s.label))));
+      Object.entries(etoSets).forEach(([k, s]) => tiles.appendChild(h('div', { class: 'stat' + (st.worklist === k ? ' on' : ''), onclick: () => { st.worklist = k; draw(); } }, h('b', null, s.list.length.toLocaleString()), h('span', null, s.label))));
       if (st.openReq) tiles.appendChild(h('a', { class: 'stat', href: '#/requests', style: 'text-decoration:none;color:inherit' }, h('b', null, st.openReq), h('span', null, 'Open requests')));
+      if (etoSets[st.worklist]) {
+        const es = etoSets[st.worklist];
+        body.appendChild(h('div', { class: 'row', style: 'justify-content:space-between;margin-bottom:8px' }, h('span', { class: 'muted' }, es.hint),
+          h('button', { class: 'btn small', onclick: () => download('worklist_' + st.worklist + '_' + today() + '.csv', toCSV(es.list, ['full_pn', 'description', 'status', 'base_pn', { label: 'Issued', get: (e) => (e.requested_at || '').slice(0, 10) }, { label: 'Issue', get: es.issue }])) }, 'Download this list')));
+        if (st.etoError) body.appendChild(etoMissingCard());
+        else body.appendChild(es.list.length ? etoTable(es.list, { label: 'Issue', get: es.issue }) : h('div', { class: 'card empty' }, 'Nothing in this list. ✓'));
+        return;
+      }
       const s = sets[st.worklist];
       body.appendChild(h('div', { class: 'row', style: 'justify-content:space-between;margin-bottom:8px' }, h('span', { class: 'muted' }, s.hint),
         h('button', { class: 'btn small', onclick: () => download('worklist_' + st.worklist + '_' + today() + '.csv', toCSV(s.list, ['old_pn', 'new_pn', 'description', 'status', { label: 'Issue', get: s.issue }])) }, 'Download this list')));
@@ -1136,13 +1175,315 @@
     draw();
   }
 
+  // ---------------------------------------------------------------- ETO (§9.5 / A.11)
+  const ETO_ST = { issued: ['Method needed', 'Pending'], method_released: ['Method released', 'Converted'], cataloged: ['Cataloged', 'New'], inactive: ['Inactive', 'Excluded'] };
+  const etoStatus = (s) => h('span', { class: 'st ' + (ETO_ST[s] || ['', ''])[1] }, (ETO_ST[s] || [s])[0]);
+  async function loadEto() {
+    st.eto = { options: [], numbers: [], usage: [], reviews: [] }; st.etoError = null;
+    try {
+      const [options, numbers, usage, reviews] = await Promise.all([api.etoOptions(), api.etoNumbers(), api.etoUsage(), api.etoReviews()]);
+      Object.assign(st.eto, { options, numbers, usage, reviews });
+    } catch (e) { st.etoError = e.message || String(e); }
+    indexEto();
+  }
+  function indexEto() {
+    const defs = Object.fromEntries(st.eto.options.map((d) => [d.code, d]));
+    st.etoById = new Map(st.eto.numbers.map((e) => [e.id, e]));
+    st.etoByFull = new Map(st.eto.numbers.map((e) => [e.full_pn.toUpperCase(), e]));
+    st.eto.numbers.forEach((e) => {
+      e._opts = (e.option_set || []).map((o) => R.eto.text(o, defs[o.code]));
+      e._hay = [e.full_pn, e.base_pn, e.description, e.catalog_pn || '', e._opts.join(' '), (e.option_set || []).map((o) => (defs[o.code] || {}).label || o.code).join(' ')].join(' ').toLowerCase();
+      const since = Date.now() - 730 * 864e5;
+      const u = st.eto.usage.filter((x) => x.eto_id === e.id);
+      e._orders = u.length;
+      e._orders24 = u.filter((x) => new Date(x.order_date || x.entered_at).getTime() >= since).length;
+      e._flag = R.eto.reviewFlag(e, st.eto.usage, st.eto.reviews);
+    });
+  }
+  function etoBaseDesc(base) {
+    const cat = (st.byNew.get(base.toUpperCase()) || []).find((p) => ['Converted', 'New', 'Unchanged'].includes(p.status));
+    return cat ? cat.description : R.suggestDescription(base);
+  }
+  function etoTable(list, extra) {
+    return h('div', { class: 'tablewrap' }, h('table', { class: 't' },
+      h('thead', null, h('tr', null, ['ETO number', 'Description', 'Status', 'Orders (24 mo)', 'Catalog number'].map((x) => h('th', null, x)), extra ? h('th', null, extra.label) : null)),
+      h('tbody', null, list.map((e) => h('tr', { class: 'click', onclick: () => go('#/eto/' + e.id) },
+        h('td', { class: 'pn new' }, e.full_pn), h('td', null, e.description), h('td', null, etoStatus(e.status)),
+        h('td', null, String(e._orders24 || 0)), h('td', { class: 'pn' }, e.catalog_pn ? ['Replaced by ', h('b', null, e.catalog_pn)] : ''),
+        extra ? h('td', { class: 'small' }, extra.get(e)) : null)))));
+  }
+  function etoMissingCard() {
+    return h('div', { class: 'card', style: 'border-color:var(--warn)' }, h('b', null, 'The ETO tables are not set up yet. '),
+      atLeast('admin') ? 'Run setup/update_2026-12-31.sql in Supabase (SQL Editor → paste → Run), then reload.' : 'Ask a portal admin to finish the Dec 31 update.',
+      h('div', { class: 'small muted', style: 'margin-top:6px' }, st.etoError || ''));
+  }
+
+  // ---- Sales: ETO lookup
+  function viewEto(main, arg, params) {
+    if (arg) return viewEtoDetail(main, arg);
+    main.appendChild(h('h1', null, 'ETO Lookup'));
+    main.appendChild(h('p', { class: 'sub' }, 'Get the engineer-to-order number for a motor build that differs from the catalog motor (§9.5). Same build = same number; any different option = the next sequence. Sales gets the number now; Engineering releases the method before the job is released.'));
+    if (st.etoError) { main.appendChild(etoMissingCard()); return; }
+    const f = st.etoForm = st.etoForm || { base: '', sel: {}, override: false, desc: '', descTouched: false, so: '', customer: '', date: today() };
+    if (params && params.get('base')) { f.base = params.get('base').toUpperCase(); f.descTouched = false; }
+    const eng = atLeast('approver');
+    const baseIn = h('input', { class: 'mono searchbox', value: f.base, placeholder: 'e.g. D14-300360-23K4   (everything before -X###)', autocomplete: 'off', spellcheck: 'false' });
+    const baseInfo = h('div'); const optBox = h('div', { class: 'stack' }); const out = h('div', { class: 'stack' }); const register = h('div');
+    const descIn = h('textarea', { rows: 3 });
+    const soIn = h('input', { value: f.so, placeholder: 'e.g. SO-24518' }), custIn = h('input', { value: f.customer, placeholder: 'Customer name' }), dateIn = h('input', { type: 'date', value: f.date });
+    soIn.oninput = () => (f.so = soIn.value); custIn.oninput = () => (f.customer = custIn.value); dateIn.oninput = () => (f.date = dateIn.value);
+    descIn.oninput = () => { f.desc = descIn.value; f.descTouched = true; };
+    const parsed = () => { const p = R.parseC(f.base); const v = R.validate(f.base); return { p, v, ok: !!p && v.convention === 'C' && !p.eto && !p.suffix && v.ok }; };
+
+    function drawBase() {
+      baseInfo.innerHTML = '';
+      if (!f.base) return;
+      const { p, v, ok } = parsed();
+      if (p && (p.eto || p.suffix)) ap(baseInfo, h('div', { class: 'verdict warn' }, 'Enter the base only — leave off ' + [p.eto && '-' + p.eto, p.suffix && '-' + p.suffix].filter(Boolean).join(' and ') + '. Base: ', h('b', { class: 'mono' }, p.base)));
+      else if (!ok) ap(baseInfo, verdictBlock(v));
+      else {
+        const cat = (st.byNew.get(f.base) || [])[0];
+        const onBase = st.eto.numbers.filter((e) => e.base_pn === f.base);
+        ap(baseInfo, h('div', { class: 'verdict good' }, '✓ ', h('span', { class: 'mono' }, f.base), ' — ', etoBaseDesc(f.base)),
+          h('div', { class: 'small muted', style: 'margin-top:6px' }, cat ? 'In the catalog as ' + (cat.old_pn ? cat.old_pn + ' → ' : '') + cat.new_pn + '. ' : 'Not a catalog motor — that is fine for an ETO; the base fields describe the motor as built. ',
+            onBase.length ? onBase.length + ' ETO number' + (onBase.length > 1 ? 's' : '') + ' already issued on this base (next would be X' + String(Math.max(...onBase.map((e) => e.seq)) + 1).padStart(3, '0') + ').' : 'No ETO numbers on this base yet (first will be X001).'));
+      }
+    }
+    function drawOptions() {
+      optBox.innerHTML = '';
+      const { p, ok } = parsed();
+      const size = ok ? p.size : null;
+      const opts = st.eto.options.filter((o) => o.active || f.sel[o.code]);
+      if (eng) ap(optBox, h('label', { class: 'small' }, h('input', { type: 'checkbox', checked: f.override, onchange: (e) => { f.override = e.target.checked; drawOptions(); refresh(); } }), ' Engineering override — allow review-only options and frames not on the list'));
+      opts.forEach((o) => {
+        const frameOk = !o.frames || !size || o.frames.includes(size);
+        const blocked = (!frameOk || o.review_only) && !(eng && f.override);
+        const on = !!f.sel[o.code];
+        const row = h('div', { class: 'helper', style: on ? 'border-color:var(--red);background:#fff' : blocked ? 'opacity:.6' : '' },
+          h('label', { style: 'display:flex;gap:8px;align-items:center;font-weight:700;cursor:' + (blocked && !on ? 'not-allowed' : 'pointer') },
+            h('input', { type: 'checkbox', checked: on, disabled: blocked && !on, onchange: (e) => { if (e.target.checked) f.sel[o.code] = {}; else delete f.sel[o.code]; f.descTouched = false; drawOptions(); refresh(); } }),
+            o.label, h('span', { class: 'pill' }, o.code),
+            o.review_only ? h('span', { class: 'st Pending' }, 'Engineering issues') : null,
+            o.frames ? h('span', { class: 'small muted', style: 'font-weight:400' }, o.frames.map((x) => +x + '"').join(', ')) : h('span', { class: 'small muted', style: 'font-weight:400' }, 'any frame'),
+            !frameOk ? h('span', { class: 'small', style: 'color:var(--bad);font-weight:400' }, 'not offered on ' + +size + '" frames') : null));
+        if (on && (o.params || []).length) {
+          const vals = f.sel[o.code];
+          ap(row, h('div', { class: 'row', style: 'margin-top:8px' }, o.params.map((pm) => {
+            let ctl;
+            if (pm.type === 'select') ctl = h('select', { onchange: (e) => { vals[pm.key] = e.target.value; f.descTouched = false; refresh(); } }, h('option', { value: '' }, 'Choose…'), (pm.options || []).map((x) => h('option', { value: x, selected: String(vals[pm.key]) === x }, x)));
+            else if (pm.type === 'bool') ctl = h('select', { onchange: (e) => { vals[pm.key] = e.target.value; f.descTouched = false; refresh(); } }, ['N', 'Y'].map((x) => h('option', { value: x, selected: (vals[pm.key] || 'N') === x }, x === 'Y' ? 'Yes' : 'No')));
+            else ctl = h('input', { type: 'number', step: 'any', value: vals[pm.key] == null ? '' : vals[pm.key], oninput: (e) => { vals[pm.key] = e.target.value; f.descTouched = false; refresh(); } });
+            return h('label', { class: 'f', style: 'flex:0 1 200px' }, h('span', null, pm.label, pm.unit ? h('span', { class: 'hint' }, ' (' + pm.unit + (pm.step && pm.step !== 1 ? ', nearest ' + pm.step : '') + ')') : null), ctl);
+          })));
+        }
+        optBox.appendChild(row);
+      });
+    }
+    function refresh() {
+      out.innerHTML = '';
+      const { ok } = parsed();
+      let set = null, problem = null;
+      const chosen = Object.entries(f.sel).map(([code, params]) => ({ code, params }));
+      try { set = R.eto.normalize(chosen, st.eto.options); } catch (e) { problem = e.message; }
+      if (!ok) { ap(out, h('div', { class: 'card empty' }, 'Enter a valid base motor number to start.')); return; }
+      if (!chosen.length) { ap(out, h('div', { class: 'card empty' }, 'Pick the options or changes for this build.')); return; }
+      if (problem) { ap(out, h('div', { class: 'card' }, h('div', { class: 'verdict warn' }, problem))); return; }
+      const key = R.eto.key(set);
+      const onBase = st.eto.numbers.filter((e) => e.base_pn === f.base);
+      const match = onBase.find((e) => R.eto.key(e.option_set) === key);
+      const similar = onBase.filter((e) => e !== match && R.eto.codesKey(e.option_set) === R.eto.codesKey(set));
+      const nextSeq = 'X' + String(Math.max(0, ...onBase.map((e) => e.seq)) + 1).padStart(3, '0');
+      if (!f.descTouched) { f.desc = R.eto.describe(etoBaseDesc(f.base), set, st.eto.options); }
+      descIn.value = f.desc;
+      const card = h('div', { class: 'card stack' });
+      if (match && match.status === 'cataloged') {
+        ap(card, h('div', { class: 'small muted' }, 'This build was added to the catalog'),
+          h('div', { class: 'bignum' }, h('span', null, match.catalog_pn), copyBtn(match.catalog_pn)),
+          h('div', { class: 'verdict good' }, 'Use the catalog number ', h('b', null, match.catalog_pn), '. ', h('a', { href: '#/eto/' + match.id }, match.full_pn), ' was its ETO number and is now inactive — no new ETO is needed.'));
+      } else if (match) {
+        ap(card, h('div', { class: 'small muted' }, 'Same build already has a number'),
+          h('div', { class: 'bignum' }, h('span', null, match.full_pn), copyBtn(match.full_pn)),
+          h('div', null, etoStatus(match.status), ' ', h('a', { href: '#/eto/' + match.id }, 'Open record'), ' · ', match._orders + ' order' + (match._orders === 1 ? '' : 's') + ' so far'),
+          match.status === 'inactive' ? h('div', { class: 'verdict bad' }, 'This ETO is inactive — ask Engineering before using it.') : null,
+          h('div', { class: 'small muted' }, match.description));
+      } else {
+        ap(card, h('div', { class: 'small muted' }, 'New build — the next number on this base'),
+          h('div', { class: 'bignum' }, h('span', null, f.base + '-' + nextSeq)),
+          similar.length ? h('div', { class: 'verdict warn' }, 'Similar builds on this base (same options, different values) — check none of these is the same motor:',
+            similar.map((e) => h('div', { style: 'font-weight:400;margin-top:4px' }, h('a', { href: '#/eto/' + e.id, class: 'mono' }, e.full_pn), ' — ', e._opts.join('; ')))) : null,
+          onBase.length && !similar.length ? h('div', { class: 'small muted' }, 'Other ETOs on this base: ', onBase.slice(0, 6).map((e) => h('a', { href: '#/eto/' + e.id, class: 'mono', style: 'margin-right:8px' }, e.full_pn))) : null);
+      }
+      if (!(match && match.status === 'cataloged')) {
+        ap(card, h('label', { class: 'f' }, 'Description' + (match ? ' (on record)' : ' — base description, then each option'), match ? h('div', { class: 'small', style: 'text-transform:none;font-weight:400;color:var(--ink)' }, match.description) : descIn),
+          h('div', { class: 'row' }, h('label', { class: 'f grow' }, 'Sales order', soIn), h('label', { class: 'f grow' }, 'Customer', custIn), h('label', { class: 'f' }, 'Order date', dateIn)));
+        if (atLeast('contributor')) {
+          const label = match ? (match.status === 'inactive' ? 'Inactive — ask Engineering' : 'Use ' + match.full_pn + ' and log this order') : 'Issue ' + f.base + '-' + nextSeq;
+          ap(card, h('button', { class: 'btn primary', disabled: match && match.status === 'inactive', onclick: async () => {
+            if (!f.so.trim() && !f.customer.trim() && !confirm('No sales order or customer entered — continue without logging an order?')) return;
+            const r = await guard(() => api.etoIssue({ base: f.base, options: set, description: f.desc, sales_order: f.so, customer: f.customer, order_date: f.date, override: eng && f.override }));
+            await loadEto();
+            const e = st.etoById.get(r.id);
+            out.innerHTML = '';
+            ap(out, h('div', { class: 'card', style: 'border-left:4px solid var(--ok)' },
+              h('div', { class: 'small muted' }, r.status === 'cataloged' ? 'Cataloged — use the catalog number' : r.created ? 'New ETO number issued' : 'Existing ETO number — order logged'),
+              h('div', { class: 'bignum' }, h('span', null, r.status === 'cataloged' ? r.catalog_pn : r.full_pn), copyBtn(r.status === 'cataloged' ? r.catalog_pn : r.full_pn)),
+              h('p', null, r.description), h('p', { class: 'small muted' }, r.created ? 'Engineering sees it under Worklist → ETO: method needed.' : ''),
+              h('div', { class: 'row' }, h('a', { class: 'btn', href: '#/eto/' + r.id }, 'Open record'), h('button', { class: 'btn', onclick: () => { st.etoForm = null; go('#/eto'); } }, 'Start another'))));
+            f.so = ''; soIn.value = ''; drawRegister(); drawBase();
+            if (e) toast(r.created ? 'Issued ' + r.full_pn : 'Logged order on ' + r.full_pn);
+          } }, label));
+        } else ap(card, h('p', { class: 'small muted' }, 'Viewers can look up ETO numbers; Sales (contributors) issue them.'));
+      }
+      out.appendChild(card);
+    }
+    let rq = '';
+    function drawRegister() {
+      register.innerHTML = '';
+      const q = h('input', { placeholder: 'Filter: number, base, option or description…', value: rq, style: 'max-width:380px' });
+      const terms = rq.toLowerCase().split(/\s+/).filter(Boolean);
+      const list = st.eto.numbers.filter((e) => terms.every((t) => e._hay.includes(t))).sort((a, b) => (b.requested_at || '').localeCompare(a.requested_at || ''));
+      q.addEventListener('input', () => { rq = q.value; const pos = q.selectionStart; drawRegister(); const nq = register.querySelector('input'); nq.focus(); nq.setSelectionRange(pos, pos); });
+      ap(register, h('h2', null, 'ETO register (A.11) — ', st.eto.numbers.length + ' numbers'), h('div', { class: 'row', style: 'margin-bottom:8px' }, q),
+        list.length ? etoTable(list.slice(0, 300)) : h('div', { class: 'card empty' }, 'No ETO numbers match.'));
+    }
+    let t;
+    baseIn.addEventListener('input', () => { const v = baseIn.value.toUpperCase(); if (v !== baseIn.value) { const pos = baseIn.selectionStart; baseIn.value = v; baseIn.setSelectionRange(pos, pos); } clearTimeout(t); t = setTimeout(() => { f.base = baseIn.value.trim(); f.descTouched = false; drawBase(); drawOptions(); refresh(); }, 150); });
+    ap(main, h('div', { class: 'card' }, h('label', { class: 'f' }, '1. Base motor number', baseIn), baseInfo),
+      h('div', { class: 'grid2' }, h('div', { class: 'card stack' }, h('h2', { style: 'margin:0' }, '2. Options and changes'), optBox), h('div', { class: 'stack' }, h('h2', { style: 'margin:0 0 -4px' }, '3. ETO number'), out)),
+      register);
+    drawBase(); drawOptions(); refresh(); drawRegister();
+    baseIn.focus();
+  }
+
+  // ---- ETO record (Part Record line for A.11)
+  function viewEtoDetail(main, arg) {
+    const e = st.etoById && st.etoById.get(+arg);
+    if (!e) { main.appendChild(h('div', { class: 'card' }, 'That ETO number was not found. ', h('a', { href: '#/eto' }, 'Back to ETO Lookup'))); return; }
+    const defs = Object.fromEntries(st.eto.options.map((d) => [d.code, d]));
+    const usage = st.eto.usage.filter((u) => u.eto_id === e.id);
+    const reviews = st.eto.reviews.filter((r) => r.eto_id === e.id);
+    const reload = async () => { await loadEto(); render(); };
+    main.appendChild(h('p', null, h('a', { href: '#/eto' }, '← ETO Lookup')));
+    const left = h('div', { class: 'stack' }), right = h('div', { class: 'stack' });
+    main.appendChild(h('div', { class: 'grid2' }, left, right));
+    ap(left, h('div', { class: 'card' },
+      h('div', { class: 'small muted' }, 'ETO number'), h('div', { class: 'bignum' }, h('span', null, e.full_pn), copyBtn(e.full_pn)),
+      e.status === 'cataloged' ? h('div', { class: 'verdict good' }, 'Replaced by catalog number ', h('a', { href: '#/search?q=' + encodeURIComponent(e.catalog_pn), class: 'mono' }, e.catalog_pn), ' — this ETO number is inactive.') : null,
+      h('dl', { class: 'kv', style: 'margin-top:12px' },
+        h('dt', null, 'Status'), h('dd', null, etoStatus(e.status)),
+        h('dt', null, 'Base motor'), h('dd', null, h('a', { class: 'mono', href: '#/eto?base=' + encodeURIComponent(e.base_pn) }, e.base_pn), ' · sequence X' + String(e.seq).padStart(3, '0')),
+        h('dt', null, 'Description'), h('dd', null, e.description),
+        h('dt', null, 'Options'), h('dd', null, (e.option_set || []).map((o) => h('div', null, h('span', { class: 'pill' }, o.code), ' ', R.eto.text(o, defs[o.code])))),
+        h('dt', null, 'Issued'), h('dd', null, (e.requested_by_email || 'legacy load') + ' · ' + fmtDate(e.requested_at)),
+        e.method_released_at ? [h('dt', null, 'Method released'), h('dd', null, (e.method_released_by_email || '—') + ' · ' + fmtDate(e.method_released_at))] : null,
+        e.cataloged_at ? [h('dt', null, 'Cataloged'), h('dd', null, (e.cataloged_by_email || '') + ' · ' + fmtDate(e.cataloged_at))] : null,
+        e.notes ? [h('dt', null, 'Notes'), h('dd', { class: 'small', style: 'white-space:pre-wrap' }, e.notes)] : null)));
+    // orders
+    const oc = h('div', { class: 'card' }, h('h2', { style: 'margin-top:0' }, 'Orders (' + usage.length + ')'),
+      e._flag ? h('div', { class: 'verdict warn' }, e._flag.orders + ' orders / ' + e._flag.customers + ' customers in 24 months — flagged for catalog review') : null,
+      usage.length ? h('div', { class: 'tablewrap' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['Date', 'Sales order', 'Customer', 'Entered by'].map((x) => h('th', null, x)))),
+        h('tbody', null, usage.map((u) => h('tr', null, h('td', null, u.order_date), h('td', { class: 'pn' }, u.sales_order || ''), h('td', null, u.customer || ''), h('td', { class: 'small muted' }, u.entered_by_email || '')))))) : h('p', { class: 'muted small' }, 'No orders logged.'));
+    if (atLeast('contributor') && ['issued', 'method_released'].includes(e.status)) {
+      const so = h('input', { placeholder: 'Sales order' }), cu = h('input', { placeholder: 'Customer' }), dt = h('input', { type: 'date', value: today() });
+      ap(oc, h('div', { class: 'row', style: 'margin-top:10px' }, h('div', { class: 'grow' }, so), h('div', { class: 'grow' }, cu), dt,
+        h('button', { class: 'btn', onclick: async () => { await guard(() => api.etoLogUsage(e.id, { sales_order: so.value, customer: cu.value, order_date: dt.value }), 'Order logged'); reload(); } }, 'Log order')));
+    }
+    left.appendChild(oc);
+    // engineering
+    if (atLeast('approver')) {
+      if (e.status === 'issued') {
+        const note = h('input', { placeholder: 'Method / routing reference (optional)' });
+        right.appendChild(h('div', { class: 'card stack' }, h('h2', { style: 'margin:0' }, 'Method'), h('p', { class: 'small muted', style: 'margin:0' }, 'Build the method in Epicor before the job is released, then mark it here.'),
+          note, h('button', { class: 'btn ok', onclick: async () => { await guard(() => api.etoRelease(e.id, note.value.trim()), 'Method released'); reload(); } }, 'Mark method released')));
+      }
+      if (e.status !== 'cataloged') {
+        let proposed = e.base_pn;
+        const used = (n) => (st.byNew.get(n.toUpperCase()) || []).some((p) => ['Converted', 'New', 'Pending'].includes(p.status));
+        const catIn = h('input', { class: 'mono', value: proposed });
+        const catDesc = h('input', { value: e.description });
+        const note = h('input', { placeholder: 'Note (required to reject)' });
+        const warnBox = h('div');
+        const check = () => {
+          warnBox.innerHTML = '';
+          const n = catIn.value.trim().toUpperCase(); const v = R.validate(n);
+          if (/-X\d{3}/.test(n)) return ap(warnBox, h('div', { class: 'verdict bad' }, 'The catalog number has no ETO sequence.'));
+          if (!v.ok) return ap(warnBox, verdictBlock(v));
+          if (used(n)) {
+            const p = R.parseC(n);
+            ap(warnBox, h('div', { class: 'verdict warn' }, n + ' already identifies another build. Add a Construction Code for the difference (§11)' + (p && !p.construction ? ':' : '.'),
+              p && !p.construction ? h('div', { class: 'row', style: 'margin-top:6px' }, (R.codes.construction || []).map((c) => h('button', { class: 'btn small', onclick: () => { catIn.value = p.base + '-' + c.code + (p.suffix ? '-' + p.suffix : ''); check(); } }, c.code + ' — ' + c.name))) : null));
+          } else ap(warnBox, h('div', { class: 'verdict good' }, '✓ ' + n + ' is free'));
+        };
+        catIn.addEventListener('input', () => { catIn.value = catIn.value.toUpperCase(); check(); });
+        right.appendChild(h('div', { class: 'card stack' }, h('h2', { style: 'margin:0' }, 'Catalog review'),
+          h('p', { class: 'small muted', style: 'margin:0' }, e._flag ? 'Flagged: ' + e._flag.orders + ' orders, ' + e._flag.customers + ' customers in 24 months.' : 'Not flagged yet (3+ orders or 2+ customers in 24 months). You can still review it.'),
+          h('label', { class: 'f' }, 'Catalog number (no X)', catIn), warnBox, h('label', { class: 'f' }, 'Catalog description', catDesc), note,
+          h('div', { class: 'row' },
+            h('button', { class: 'btn ok', onclick: async () => {
+              const n = catIn.value.trim().toUpperCase();
+              if (!R.validate(n).ok) return toast('Fix the catalog number first', true);
+              if (!confirm('Add ' + n + ' to the catalog (through the approval queue) and make ' + e.full_pn + ' inactive?')) return;
+              await guard(() => api.etoReview(e.id, { decision: 'accept', note: note.value.trim(), catalog_pn: n, catalog_desc: catDesc.value.trim() }), 'Accepted — ' + n + ' is in the approval queue');
+              await refreshReqCount(); reload();
+            } }, 'Accept into catalog'),
+            h('button', { class: 'btn danger', onclick: async () => { if (!note.value.trim()) return toast('Give a reason in the note box', true); await guard(() => api.etoReview(e.id, { decision: 'reject', note: note.value.trim() }), 'Not cataloged — hidden from the flag for 12 months'); reload(); } }, 'Keep as ETO'))));
+        check();
+      }
+      const d = h('textarea', { rows: 2 }, ''); d.value = e.description;
+      const n = h('textarea', { rows: 2 }); n.value = e.notes || '';
+      const s = h('select', { style: 'width:auto' }, ['issued', 'method_released', 'inactive'].map((x) => h('option', { value: x, selected: x === e.status }, ETO_ST[x][0])));
+      right.appendChild(h('details', { class: 'card' }, h('summary', { style: 'cursor:pointer;font-weight:700' }, 'Edit record (revision, notes, status)'),
+        h('div', { class: 'stack', style: 'margin-top:10px' }, h('p', { class: 'small muted', style: 'margin:0' }, 'A correction that does not change the build is a revision (ENG-PRT-002), not a new number.'),
+          h('label', { class: 'f' }, 'Description', d), h('label', { class: 'f' }, 'Notes', n), e.status !== 'cataloged' ? h('label', { class: 'f' }, 'Status', s) : null,
+          h('button', { class: 'btn primary', onclick: async () => { await guard(() => api.etoUpdate(e.id, { description: d.value, notes: n.value, status: e.status === 'cataloged' ? null : s.value }), 'Saved'); reload(); } }, 'Save'))));
+    }
+    if (reviews.length) right.appendChild(h('div', { class: 'card' }, h('h2', { style: 'margin-top:0' }, 'Catalog reviews'),
+      reviews.map((r) => h('div', { class: 'note' }, h('b', null, r.decision === 'accept' ? 'Accepted → ' + r.catalog_pn : 'Kept as ETO'), ' — ' + (r.by_email || '') + ' · ' + fmtDate(r.at), r.note ? h('div', { class: 'small' }, r.note) : null))));
+  }
+
+  // ---- Admin: ETO option list
+  function adminEto(body) {
+    if (st.etoError) { body.appendChild(etoMissingCard()); return; }
+    body.appendChild(h('div', { class: 'card small' }, 'The options Sales can pick in ETO Lookup. ', h('b', null, 'Template'), ' builds the description: ', h('code', null, '{key}'), ' inserts a value, ', h('code', null, '{key? TEXT}'), ' adds TEXT when a Yes/No is Yes. ',
+      h('b', null, 'Parameters'), ' are JSON: key, label, type (number, int, select, bool), unit, step (rounding), options (for select), required. ',
+      h('b', null, 'Frames'), ': motor sizes like 06, 08, 10 — blank means any. Changing an option does not change ETO numbers already issued.'));
+    const rows = st.eto.options.map((o) => Object.assign({}, o));
+    const wrap = h('div', { class: 'stack' });
+    const draw = () => {
+      wrap.innerHTML = '';
+      rows.forEach((o, i) => {
+        const isNew = !st.eto.options.some((x) => x.code === o.code);
+        const code = h('input', { class: 'mono', value: o.code || '', disabled: !isNew && !!o.code, style: 'width:90px' });
+        const label = h('input', { value: o.label || '' }); const tpl = h('input', { class: 'mono', value: o.desc_template || '' });
+        const frames = h('input', { value: (o.frames || []).join(', '), placeholder: 'any' });
+        const sort = h('input', { type: 'number', value: o.sort == null ? 100 : o.sort, style: 'width:80px' });
+        const rv = h('input', { type: 'checkbox', checked: o.review_only }), act = h('input', { type: 'checkbox', checked: o.active !== false });
+        const params = h('textarea', { rows: 2, class: 'mono' }); params.value = JSON.stringify(o.params || []);
+        ap(wrap, h('div', { class: 'card stack', style: o.active === false ? 'opacity:.7' : '' },
+          h('div', { class: 'row' }, h('label', { class: 'f' }, 'Code', code), h('label', { class: 'f grow' }, 'Label', label), h('label', { class: 'f grow' }, 'Description template', tpl), h('label', { class: 'f' }, 'Frames', frames), h('label', { class: 'f' }, 'Order', sort)),
+          h('label', { class: 'f' }, 'Parameters (JSON)', params),
+          h('div', { class: 'row', style: 'align-items:center' }, h('label', { class: 'small' }, rv, ' Engineering issues it (review-only)'), h('label', { class: 'small' }, act, ' Active'),
+            h('button', { class: 'btn primary small', onclick: async () => {
+              let pj; try { pj = JSON.parse(params.value || '[]'); if (!Array.isArray(pj)) throw 0; } catch (e) { return toast('Parameters must be a JSON list', true); }
+              const c = code.value.trim().toUpperCase(); if (!/^[A-Z0-9]{2,6}$/.test(c)) return toast('Code: 2–6 letters/digits', true);
+              const fr = frames.value.split(/[ ,]+/).map((x) => x.trim()).filter(Boolean).map((x) => x.padStart(2, '0'));
+              const row = { code: c, label: label.value.trim(), desc_template: tpl.value.trim() || label.value.trim().toUpperCase(), params: pj, frames: fr.length ? fr : null, review_only: rv.checked, active: act.checked, sort: +sort.value || 100 };
+              await guard(() => api.saveEtoOption(row), 'Saved ' + c); await loadEto(); rows[i] = Object.assign({}, st.eto.options.find((x) => x.code === c) || row); draw();
+            } }, 'Save'),
+            !isNew && !st.eto.numbers.some((e) => (e.option_set || []).some((x) => x.code === o.code)) ? h('button', { class: 'btn small danger', onclick: async () => { if (!confirm('Delete option ' + o.code + '?')) return; await guard(() => api.deleteEtoOption(o.code), 'Deleted'); await loadEto(); rows.splice(i, 1); draw(); } }, 'Delete') : h('span', { class: 'small muted' }, isNew ? '' : 'In use — untick Active to retire it'))));
+      });
+      ap(wrap, h('button', { class: 'btn', onclick: () => { rows.push({ code: '', label: '', desc_template: '', params: [], frames: null, review_only: false, active: true, sort: 100 }); draw(); } }, 'Add option'));
+    };
+    body.appendChild(wrap); draw();
+  }
+
   // ---------------------------------------------------------------- code reference
   const CODE_TABS = [
     ['families_a', 'A.1 Motor families', ['code', 'name']], ['sizes', 'A.2 Sizes', ['code', 'name']], ['kits', 'A.3 Kits', ['code', 'name', 'use']],
     ['part_ids', 'A.4 Part IDs', ['code', 'name', 'kits']], ['materials', 'A.5 Materials', ['code', 'name']], ['elec', 'A.6 Volt / pole', ['code', 'name']],
     ['families_b', 'A.7 Families (B)', ['code', 'name', 'notes']], ['types', 'A.8 Types', ['code', 'name']], ['size_guide', 'Size field guide', ['cls', 'holds', 'example']],
     ['dim_rules', 'Dimension tokens', ['app', 'enc', 'ex']], ['assembly_rules', 'Assemblies', ['cls', 'spec', 'rule']], ['thrust_rules', 'Thrust / boiler', ['comp', 'pid', 'rule']],
-    ['suffixes', 'Suffixes', ['code', 'name']], ['construction', 'Construction (C)', ['code', 'name']], ['boiler_mfrs', 'Boiler mfrs', ['code', 'name']], ['oring_series', 'O-ring series', ['series', 'range', 'cs']],
+    ['suffixes', 'Suffixes', ['code', 'name']], ['construction', 'Construction (C)', ['code', 'name']], ['c_suffixes', 'Motor suffixes (C)', ['code', 'name']], ['eto_section', 'A.11 ETO sequence', []], ['boiler_mfrs', 'Boiler mfrs', ['code', 'name']], ['oring_series', 'O-ring series', ['series', 'range', 'cs']],
   ];
   const COL_LABEL = { code: 'Code', name: 'Meaning', use: 'When to use', kits: 'Kit(s)', notes: 'Notes', cls: 'Item / part class', holds: 'What the field holds', example: 'Example', app: 'Application', enc: 'Encoding', ex: 'Example', spec: 'Spec treatment', rule: 'Rule', comp: 'Component', pid: 'Part ID and kit', series: 'Series', range: 'Dash range', cs: 'Cross section' };
   function viewCodes(main) {
@@ -1156,7 +1497,16 @@
     ap(main, tabs, h('div', { class: 'row', style: 'margin-bottom:10px' }, q, atLeast('admin') ? h('button', { class: 'btn', onclick: () => { editing = !editing; draw(); } }, 'Edit tables') : null), body);
     const draw = () => {
       tabs.innerHTML = ''; body.innerHTML = '';
-      CODE_TABS.forEach(([k, label]) => tabs.appendChild(h('button', { class: st.codesTab === k ? 'on' : '', onclick: () => { st.codesTab = k; draw(); } }, label + ' (' + (C[k] || []).length + ')')));
+      CODE_TABS.forEach(([k, label]) => tabs.appendChild(h('button', { class: st.codesTab === k ? 'on' : '', onclick: () => { st.codesTab = k; draw(); } }, label + (k === 'eto_section' ? '' : ' (' + (C[k] || []).length + ')'))));
+      if (st.codesTab === 'eto_section') {
+        const a11 = C.eto || {};
+        ap(body, h('div', { class: 'card' }, h('h2', { style: 'margin-top:0' }, a11.section || 'A.11 Convention C — ETO Sequence'), h('p', null, a11.text || ''),
+          h('p', { class: 'small muted' }, 'Format: [Family][Size]-[HP][Ph][Hz]-[Volt/Pole]-[Construction (opt.)]-[ETO X001–X999 (opt.)]-[Suffix (opt.)]. Example: D14-300360-23K4-X001; H10-010360-2302-HYB-X002-R. The register is on the ', h('a', { href: '#/eto' }, 'ETO Lookup'), ' page.')),
+          h('h2', null, 'ETO options Sales can pick'), st.etoError ? etoMissingCard() : h('div', { class: 'tablewrap' }, h('table', { class: 't' }, h('thead', null, h('tr', null, ['Code', 'Option', 'Description text', 'Frames', 'Issued by'].map((x) => h('th', null, x)))),
+            h('tbody', null, st.eto.options.filter((o) => o.active).map((o) => h('tr', null, h('td', { class: 'pn new' }, o.code), h('td', null, o.label), h('td', { class: 'pn small' }, o.desc_template), h('td', null, o.frames ? o.frames.map((x) => +x + '"').join(', ') : 'any'), h('td', null, o.review_only ? 'Engineering' : 'Sales')))))),
+          atLeast('admin') ? h('p', { class: 'small' }, 'Admins edit the option list on ', h('a', { href: '#/admin' }, 'Admin → ETO options'), '.') : null);
+        return;
+      }
       const [key, , cols] = CODE_TABS.find((t) => t[0] === st.codesTab);
       const term = q.value.trim().toLowerCase();
       const rows = (C[key] || []).map((r, i) => [r, i]).filter(([r]) => !term || cols.some((c) => String(r[c] || '').toLowerCase().includes(term)));
@@ -1202,6 +1552,10 @@
         Object.values(sets).forEach((s) => s.list.forEach((p) => rows.push({ p, list: s.label, issue: s.issue(p) })));
         download('SunStar_Worklist_' + today() + '.csv', toCSV(rows, [{ label: 'List', get: (r) => r.list }, { label: 'Old Part Number', get: (r) => r.p.old_pn }, { label: 'New Part Number', get: (r) => r.p.new_pn }, { label: 'Description', get: (r) => r.p.description }, { label: 'Issue', get: (r) => r.issue }]));
       }),
+      item('ETO list', 'Every ETO number (A.11): number, description, status, base, catalog number, and how often it was ordered.', 'Download CSV', () => {
+        if (st.etoError) return toast('The ETO tables are not set up yet', true);
+        download('SunStar_ETO_List_' + today() + '.csv', toCSV(st.eto.numbers.slice().sort((a, b) => a.full_pn.localeCompare(b.full_pn)), ['full_pn', 'description', { label: 'status', get: (e) => (ETO_ST[e.status] || [e.status])[0] }, 'base_pn', 'catalog_pn', { label: 'options', get: (e) => e._opts.join('; ') }, { label: 'orders', get: (e) => e._orders }, { label: 'orders_24mo', get: (e) => e._orders24 }, { label: 'issued', get: (e) => (e.requested_at || '').slice(0, 10) }, { label: 'method_released', get: (e) => (e.method_released_at || '').slice(0, 10) }]));
+      }),
       st.codes ? item('Standard code tables', 'Appendix A as a JSON file — a backup, and what you import if you ever rebuild the database.', 'Download JSON', () => download('standard_codes_' + today() + '.json', JSON.stringify(R.codes, null, 1), 'application/json')) : null);
   }
 
@@ -1210,11 +1564,11 @@
     main.appendChild(h('h1', null, 'Admin'));
     const tabs = h('div', { class: 'subtabs' }); const body = h('div');
     ap(main, tabs, body);
-    const T = [['users', 'Users & roles'], ['import', 'Import data'], ['audit', 'Activity log']];
+    const T = [['users', 'Users & roles'], ['import', 'Import data'], ['eto', 'ETO options'], ['audit', 'Activity log']];
     const draw = () => {
       tabs.innerHTML = ''; body.innerHTML = '';
       T.forEach(([k, label]) => tabs.appendChild(h('button', { class: st.adminTab === k ? 'on' : '', onclick: () => { st.adminTab = k; draw(); } }, label)));
-      ({ users: adminUsers, import: adminImport, audit: adminAudit })[st.adminTab](body);
+      ({ users: adminUsers, import: adminImport, eto: adminEto, audit: adminAudit })[st.adminTab](body);
     };
     draw();
   }
